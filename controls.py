@@ -8,7 +8,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import urlsplit
 
 import pyautogui
 import win32api
@@ -18,17 +18,30 @@ import win32process
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
 from pywinauto import Desktop
 
-# Never treat an arbitrary click, website or edit as harmless.
+# Browser accelerators are an input allowlist, never a translation from user text.
+SHORTCUTS = ("ctrl+l", "ctrl+t", "ctrl+n", "ctrl+shift+n", "ctrl+f")
 ACTIONS = {
-    "maximize": "Maximize the active window once. No coordinates.",
-    "search": "Search in the active Chrome tab. Put the exact user-supplied query in value.",
-    "chrome": "Open Chrome with a blank tab.",
-    "incognito": "Open a new Chrome Incognito window. Optional value is a complete HTTPS URL to open directly in that window.",
-    "navigate": "Open a complete https:// URL in a new Chrome tab. Put URL in value.",
+    "open_folder": "Open a Windows folder in File Explorer. Use downloads, desktop, documents, pictures, music, videos, or explorer in value.",
+    "open_app": "Open an installed app by its exact Windows Start menu name.",
+    "taskbar_click": "Click a visible Windows taskbar app or Start button at x,y.",
+    "close_tab": "Close the active regular or private Chrome tab once when requested.",
+    "minimize": "Minimize the active application window when requested.",
+    "player_button": "Activate one visible playback button by name. Use pause, play, mute or unmute in value.",
+    "seek": "Seek using a timestamped hover preview. Supply x,y on the timeline and absolute target time in value as H:MM:SS.",
+    "maximize": "Maximize the active window. No coordinates.",
+    "chrome": "Launch Chrome with a blank tab. Takes no URL or parameters.",
+    "shortcut": "Send one Chrome shortcut in value. Allowed: " + ", ".join(SHORTCUTS),
+    "navigate": "Load one full HTTPS URL from value in the active Chrome tab.",
+    "open_editor": "Launch a blank editor. Set editor to vscode or notepad.",
+    "write_note": "Open a fresh unsaved Notepad tab and write literal text in value. Never supply a filename.",
+    "find_media": "Search Downloads or Videos for a requested local video. Put only the series or title in value.",
+    "play_media": "Open one matching video in VLC. value is a returned ID and optional ISO audio preference, e.g. M3 eng.",
+    "create_file": "Save a new text or source file in Documents/Airshift Drafts. Set filename and full contents in value. Optional editor: vscode or notepad.",
     "move": "Move pointer to normalized x,y in the visible primary screen.",
-    "click": "Single left click at normalized x,y.",
+    "click": "Left click at normalized x,y. Leave value empty for one click or use double for a double-click.",
     "scroll": "Scroll at x,y. Set value to down or up.",
     "inspect": "Read ordered links and nearby numbers from the active browser page.",
+    "find_text": "Find and scroll directly to a short label, heading or term in the active Chrome page. Put text in value.",
     "reveal": "Scroll to a link. Put its exact reference from the latest inventory in value.",
     "follow": "Move to and click a link. Put its exact reference from the latest inventory in value.",
     "type": "Insert literal single-line value in the focused control. No shortcuts.",
@@ -37,14 +50,9 @@ ACTIONS = {
     "done": "Finish with a concise answer or verified result in reason.",
     "ask": "Pause for missing information or when stuck. Put question in reason.",
 }
-OPEN = frozenset(("chrome", "navigate", "incognito"))
-# The only pre-authorized endpoints. Page interaction never depends on this list.
-HOME_SITES = {"youtube": "youtube.com", "google": "google.com",
-              "github": "github.com", "wikipedia": "wikipedia.org"}
-SEARCH_PROVIDERS = {"google": ("/search", "q"), "youtube": ("/results", "search_query")}
-REVIEW = frozenset(("navigate", "incognito", "click", "type", "enter", "scroll"))
+REVIEW = frozenset(("navigate", "click", "type", "enter", "scroll"))
 POINT = frozenset(("click", "move", "scroll"))
-APPROVED_KEYS = frozenset(("action", "reason", "value", "x", "y", "frame"))
+APPROVED_KEYS = frozenset(("action", "reason", "value", "x", "y", "frame", "editor", "filename", "evidence"))
 USER = ctypes.windll.user32
 USER.GetForegroundWindow.restype = ctypes.c_void_p
 FONT = ImageFont.truetype("segoeuib.ttf", 16)
@@ -56,6 +64,10 @@ class Refused(Exception):
 
 class Changed(Refused):
     """Discard the current grant and look again before retrying."""
+
+
+class Repeated(Refused):
+    """The previous input may already have taken effect."""
 
 
 def checked(action):
@@ -70,21 +82,59 @@ def checked(action):
     if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 1200:
         raise Refused("Missing or oversized explanation.")
     value = action.get("value", "")
-    if not isinstance(value, str) or len(value) > 1500:
+    quote = action.get("evidence", "")
+    if not isinstance(quote, str) or len(quote) > 300 or (quote and not quote.isprintable()):
+        raise Refused("Invalid source excerpt.")
+    draft = name == "create_file"
+    if not isinstance(value, str) or len(value) > (10000 if draft else 1500):
         raise Refused("Invalid value.")
-    if any(not ch.isprintable() for ch in value):
+    note = name == "write_note"
+    if draft or note:
+        value = value.replace("\r\n", "\n").replace("\r", "\n")
+        action = dict(action, value=value)
+    if any(not ch.isprintable() and not ((draft or note) and ch in "\t\n") for ch in value):
         raise Refused("Hidden characters and multiline input are blocked.")
+    if name == "open_editor" or draft:
+        if draft and (not isinstance(action.get("filename"), str) or not action["filename"]):
+            raise Refused("A new file needs a filename.")
+        if action.get("editor", "") not in ("notepad", "vscode", ""):
+            raise Refused("Unsupported editor.")
+        if name == "open_editor" and (not action.get("editor") or value):
+            raise Refused("Specify the editor only.")
+    elif action.get("editor"):
+        raise Refused("Unexpected editor field.")
+    if not draft and action.get("filename"):
+        raise Refused("Unexpected filename.")
     if name == "scroll" and "x" not in action and "y" not in action:
         action = dict(action, x=630, y=620)
-    if name in POINT:
+    if name in POINT or name in ("seek","taskbar_click"):
         for axis in ("x", "y"):
             if type(action.get(axis)) is not int or not 0 <= action[axis] <= 1000:
                 raise Refused("Invalid screen location.")
+    if name=="click" and value not in ("","double"):
+        raise Refused("For clicks, use an empty value or double.")
+    if name == "find_text" and (not value.strip() or len(value)>90):
+        raise Refused("Use one short label to locate on the page.")
     if name == "scroll" and value not in ("down", "up"):
         raise Refused("Unknown scroll direction.")
-    if name == "type" and not value.strip():
+    if name in ("type","write_note","find_media","play_media") and not value.strip():
         raise Refused("Missing text.")
-    if name == "navigate" or (name == "incognito" and value):
+    if name == "shortcut":
+        keys = value.lower().replace(" ", "")
+        if keys not in SHORTCUTS:
+            raise Refused("That shortcut is not allowed.")
+        action = dict(action, value=keys)
+    if name=="player_button" and value.lower() not in ("pause","play","mute","unmute"):
+        raise Refused("Use a supported playback button.")
+    if name=="open_folder" and value.lower() not in ("downloads","desktop","documents","pictures","music","videos","explorer"):
+        raise Refused("Choose a supported Windows folder.")
+    if name=="open_app" and (not value.strip() or len(value)>100):
+        raise Refused("Provide the installed app's display name.")
+    if name=="seek" and not re.fullmatch(r"\d{1,2}:[0-5]\d:[0-5]\d",value):
+        raise Refused("Supply playback time in H:MM:SS.")
+    if name in ("chrome", "maximize","minimize","close_tab") and value:
+        raise Refused("This action accepts no parameters.")
+    if name == "navigate":
         try:
             url = urlsplit(value)
             host = url.hostname or ""
@@ -109,6 +159,28 @@ def root_at(point):
 
 def foreground():
     return USER.GetForegroundWindow() or 0
+
+
+def restricted_surface(handle):
+    """Describe why a direct action is unavailable, without sending input."""
+    if not handle or not win32gui.IsWindow(handle):
+        return ""
+    try:
+        kind = win32gui.GetClassName(handle)
+    except win32gui.error:
+        return ""
+    if kind in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW"):
+        return "terminal"
+    if kind in ("Progman", "WorkerW"):
+        return "desktop"
+    if kind in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        return "taskbar"
+    return ""
+
+
+def panel_active(pid):
+    handle = foreground()
+    return bool(handle and win32gui.IsWindow(handle) and window_pid(handle) == pid)
 
 
 def jpeg(image, quality=83):
@@ -146,15 +218,93 @@ class Screen:
         draw = ImageDraw.Draw(image)
         draw.rectangle((0, 0, 105, 23), fill="#191430")
         draw.text((5, 0), f"VIEW {self.number}", font=FONT, fill="#ffffff")
-        return jpeg(image)
+        return jpeg(image,quality=88)
 
     def location(self, point):
         return tuple(round(p * extent / screen)
                      for p, extent, screen in zip(point, self.image.size, self.size))
 
 
-def capture(number, ui_pid):
-    handle = foreground()
+def taskbar_handle(point):
+    handle = root_at(point)
+    if handle and win32gui.GetClassName(handle) in ("Shell_TrayWnd","Shell_SecondaryTrayWnd"):
+        path = executable_path(handle)
+        if path == Path(os.environ["SystemRoot"]) / "explorer.exe":
+            return handle
+    return None
+
+
+def focus_visible_window(view,point,handle,ui_pid,check):
+    """Bring the observed window forward and leave the click for the next view."""
+    check()
+    if (not handle or not win32gui.IsWindowVisible(handle) or win32gui.IsIconic(handle)
+            or window_pid(handle)==ui_pid
+            or root_at(point)!=handle or input_held()):
+        raise Changed("The visible window changed or cannot be activated.")
+    current = capture(0,ui_pid)
+    if (current.size!=view.size or root_at(point)!=handle or difference(
+            visible_area(view.image,view.location(point)),
+            visible_area(current.image,current.location(point)))>4):
+        raise Changed("The area changed before switching windows.")
+    check()
+    try:
+        win32gui.SetForegroundWindow(handle)
+    except (win32gui.error,OSError):
+        pass
+    return foreground()==handle
+
+
+def pointer_labels(point):
+    """Read nearby accessible names for deletion detection in any app."""
+    try:
+        node = Desktop(backend="uia").from_point(*point)
+        labels = []
+        for _ in range(5):
+            if not node or node.element_info.control_type=="Document":
+                break
+            labels.append(node.element_info.name or "")
+            if node.element_info.control_type=="Window":
+                break
+            node = node.parent()
+        return " ".join(labels)
+    except Exception:
+        return ""
+
+
+def taskbar_click(view, action, check, expected=None):
+    point = view.point(action)
+    handle = taskbar_handle(point)
+    if not handle or input_held():
+        raise Changed("Choose a visible taskbar button.")
+    node = Desktop(backend="uia").from_point(*point)
+    for _ in range(5):
+        if not node:
+            break
+        info = node.element_info
+        if (info.control_type in ("Button","ListItem","MenuItem") and info.name.strip()
+                and node.is_visible() and node.is_enabled() and info.process_id==window_pid(handle)):
+            identity = (handle,tuple(info.element.GetRuntimeId()),info.name.strip())
+            if not identity[1] or (expected and expected!=identity):
+                raise Changed("The taskbar button changed.")
+            check()
+            if expected:
+                if taskbar_handle(point)!=handle or input_held() or tuple(pyautogui.position())!=point:
+                    raise Changed("The taskbar or pointer moved.")
+                pyautogui.click()
+            return identity
+        if node.handle==handle and info.control_type in ("Window","Pane","ToolBar"):
+            break
+        node = node.parent()
+    raise Changed("No actionable taskbar button at that point.")
+
+
+SCREEN_LIMIT = (1920,1200)
+
+
+def capture(number, ui_pid, *, no_target=False):
+    handle = foreground() if not no_target else 0
+    if handle and window_pid(handle)==ui_pid:
+        handle = 0
     image = pyautogui.screenshot().convert("RGB")
     size = image.size
     if size != tuple(pyautogui.size()):
@@ -167,8 +317,8 @@ def capture(number, ui_pid):
             draw.rectangle(win32gui.GetWindowRect(hwnd), fill="#18152b")
         return True
     win32gui.EnumWindows(mask, None)
-    image.thumbnail((1440, 1000))
-    title = win32gui.GetWindowText(handle)[:180] if handle else ""
+    image.thumbnail(SCREEN_LIMIT)
+    title = win32gui.GetWindowText(handle)[:180] if handle else "Visible desktop · no active target"
     return Screen(number, handle, title, image, size, time.monotonic())
 
 
@@ -181,20 +331,78 @@ def chrome_path():
     raise Refused("Google Chrome was not found in a standard installation folder.")
 
 
-def is_chrome(handle):
-    """Check executable identity before trusting browser UI Automation properties."""
-    if not handle or win32gui.GetClassName(handle) != "Chrome_WidgetWin_1":
-        return False
+def executable_path(handle):
+    if not handle or not win32gui.IsWindow(handle):
+        return None
     try:
         process = win32api.OpenProcess(0x1000, False, window_pid(handle))
         size = ctypes.c_ulong(32768)
         path = ctypes.create_unicode_buffer(size.value)
         if not ctypes.windll.kernel32.QueryFullProcessImageNameW(
                 ctypes.c_void_p(int(process)), 0, path, ctypes.byref(size)):
-            return False
-        return Path(path.value) == Path(chrome_path())
+            return None
+        return Path(path.value)
+    except (OSError, win32api.error):
+        return None
+
+
+def is_chrome(handle):
+    """Check executable identity before trusting browser UI Automation properties."""
+    try:
+        return bool(handle and win32gui.IsWindow(handle) and win32gui.GetClassName(handle) == "Chrome_WidgetWin_1"
+                    and executable_path(handle) == Path(chrome_path()))
     except (OSError, Refused, win32api.error):
         return False
+
+
+def chrome_windows():
+    handles = set()
+    def collect(handle, _):
+        if win32gui.IsWindowVisible(handle) and not win32gui.IsIconic(handle) and is_chrome(handle):
+            handles.add(handle)
+    win32gui.EnumWindows(collect,None)
+    return handles
+
+
+def tab_identity(handle):
+    if not is_chrome(handle) or foreground()!=handle:
+        raise Changed("The Chrome window changed.")
+    tabs = Desktop(backend="uia").window(handle=handle).descendants(control_type="TabItem")
+    for tab in tabs:
+        if (tab.element_info.class_name=="Tab" and tab.is_visible()
+                and tab.iface_selection_item.CurrentIsSelected):
+            return tuple(tab.element_info.element.GetRuntimeId())
+    raise Changed("Could not identify Chrome's selected tab.")
+
+
+def window_action(view, name, check, original_tab):
+    handle = view.window
+    check()
+    if (not handle or foreground()!=handle or win32gui.GetWindowText(handle)[:180]!=view.title
+            or restricted_surface(handle) or input_held()):
+        raise Changed("The active window changed before the window action.")
+    if name=="minimize":
+        if not win32gui.GetWindowLong(handle,win32con.GWL_STYLE) & win32con.WS_MINIMIZEBOX:
+            raise Changed("The active window does not expose Minimize.")
+        win32gui.ShowWindow(handle,win32con.SW_MINIMIZE)
+        return "Windows confirmed minimization." if win32gui.IsIconic(handle) else "Minimize requested. Check the result."
+    if not original_tab or tab_identity(handle)!=original_tab or foreground()!=handle:
+        raise Changed("The selected tab changed before close.")
+    check()
+    pyautogui.hotkey("ctrl","w")
+    for _ in range(8):
+        time.sleep(.075)
+        check()
+        if not win32gui.IsWindow(handle):
+            return "Closed the selected Chrome tab."
+        if foreground()!=handle:
+            break
+        try:
+            if tab_identity(handle)!=original_tab:
+                return "Chrome switched away from the selected tab after Close."
+        except Changed:
+            break
+    return "Sent Close to the selected Chrome tab once. Check for a save prompt or a tab change."
 
 
 def maximize(screen, ui_pid, check):
@@ -233,55 +441,6 @@ def chrome_address(handle):
     raise Refused("Could not identify Chrome's address bar.")
 
 
-def search_tab(screen, query, provider, check):
-    """Only fixed search endpoints can bypass review. Keep the selected tab and profile."""
-    handle = screen.window
-
-    def guard():
-        check()
-        if foreground() != handle or not is_chrome(handle):
-            raise Refused("Focus the Chrome window to search.")
-        if any(win32api.GetAsyncKeyState(key) & 0x8000 for key in (16, 17, 18, 91, 92)):
-            raise Refused("Release modifier keys and retry.")
-
-    guard()
-    field = chrome_address(handle)
-    before = field.iface_value.CurrentValue
-    if not provider:
-        provider = next((name for name in SEARCH_PROVIDERS
-                         if same_site("https://" + HOME_SITES[name], before)), None)
-        if not provider:
-            if before and not before.startswith(("about:blank", "chrome://newtab")):
-                return None
-            provider = "google"
-    path, param = SEARCH_PROVIDERS[provider]
-    root = "https://www." + HOME_SITES[provider] + path
-    url = root + "?" + urlencode({param: query})
-    guard()
-    field.set_focus()
-    guard()
-    if not field.has_keyboard_focus():
-        raise Refused("Chrome's address field did not receive focus.")
-    field.iface_value.SetValue(url)
-    time.sleep(.12)
-    guard()
-    if not field.has_keyboard_focus() or field.iface_value.CurrentValue != url:
-        raise Refused("The search address changed before submission.")
-    pyautogui.press("enter")
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        check()
-        if foreground() != handle:
-            raise Refused("Focus changed while checking the search.")
-        current = field.iface_value.CurrentValue
-        parts = urlsplit(current if "://" in current else "https://" + current)
-        if (not field.has_keyboard_focus() and same_site(root, current)
-                and parts.path == urlsplit(root).path and parse_qs(parts.query).get(param) == [query]):
-            return HOME_SITES[provider]
-        time.sleep(.2)
-    raise Refused("Could not confirm the search address. Check the active tab.")
-
-
 def native_parent(control, handle, parent):
     # Children of a web document can imitate a button's name and role.
     found = False
@@ -296,14 +455,14 @@ def native_parent(control, handle, parent):
     return False
 
 
-def native_click(screen, action, check):
+def native_click(screen, action, check, probe=False):
     """Aim before review. Only recognized native operations can execute here."""
     handle = screen.window
     point = screen.point(action)
     check()
     if foreground() != handle or root_at(point) != handle or input_held():
         raise Refused("The window, target or input state changed.")
-    pyautogui.moveTo(*point, duration=.18)
+    pyautogui.moveTo(*point, duration=.08, _pause=False)
     check()
     if tuple(pyautogui.position()) != point or foreground() != handle or root_at(point) != handle:
         raise Refused("The pointer or active window changed.")
@@ -326,6 +485,8 @@ def native_click(screen, action, check):
             return False
     except Exception:
         return False
+    if probe:
+        return True
     check()
     if foreground() != handle or root_at(point) != handle:
         raise Refused("Chrome lost focus before the action.")
@@ -358,25 +519,6 @@ def browser_state(handle):
     return None
 
 
-def same_site(requested, observed):
-    actual = urlsplit(observed if "://" in observed else "https://" + observed)
-    expected = urlsplit(requested)
-    return (actual.scheme == "https" and actual.hostname is not None
-            and actual.hostname.removeprefix("www.") == expected.hostname.removeprefix("www."))
-
-
-def requested_home(action, request):
-    """Only exact homepages named by the user qualify. Never trust the model's reason."""
-    url = action.get("value", "")
-    if action["action"] == "incognito" and not url:
-        return True
-    if action["action"] not in ("navigate", "incognito"):
-        return False
-    match = re.fullmatch(r"https://(?:www\.)?([a-z.]+)/?", url)
-    return bool(match and any(match[1] == host and re.search(r"\b" + site + r"\b", request, re.I)
-                              for site, host in HOME_SITES.items()))
-
-
 def focused_control(handle):
     # Include the focus child. Chromium may use a single HWND for multiple DOM controls.
     from ctypes import wintypes
@@ -395,20 +537,17 @@ def focused_control(handle):
 
 def target_details(screen, action, ui_pid):
     name = action["action"]
-    if name in ("navigate", "incognito"):
-        title = "Open in Chrome Incognito" if name == "incognito" else "Open a new Chrome tab"
-        return {"title": title, "detail": action.get("value", "Blank tab"), "handle": 0}, None
     handle = screen.window
     if not handle or window_pid(handle) == ui_pid or foreground() != handle:
         raise Refused("Focus the target application and try again.")
-    if win32gui.GetClassName(handle) in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW",
-                                        "Progman", "WorkerW", "Shell_TrayWnd"):
+    if restricted_surface(handle) and name not in ("click","move"):
         raise Refused("Terminal, desktop and taskbar input are blocked.")
     point = screen.point(action) if name in POINT else None
     if point and root_at(point) != handle:
         raise Refused("Target is covered or outside the active window.")
     title = {"type": "Type literal text", "enter": "Press Enter", "click": "Left click",
-             "scroll": "Scroll " + action.get("value", ""), "move": "Move pointer"}[name]
+             "scroll": "Scroll " + action.get("value", ""), "move": "Move pointer",
+             "navigate": "Open in the current Chrome tab", "shortcut": "Browser shortcut"}[name]
     detail = screen.title
     if point:
         detail += f"\nScreen position  {point[0]}, {point[1]}"
@@ -416,7 +555,7 @@ def target_details(screen, action, ui_pid):
         ImageDraw.Draw(preview).ellipse((86, 37, 104, 55), outline="#ff477e", width=3)
         preview = preview.resize((380, 184))
     else:
-        if name == "type":
+        if name in ("type", "navigate"):
             detail += "\n\n" + action["value"]
         preview = screen.image.copy()
         preview.thumbnail((440, 230))
@@ -424,17 +563,19 @@ def target_details(screen, action, ui_pid):
             "image": jpeg(preview, 93)}, focused_control(handle)
 
 
-def verify_target(before, after, action, ui_pid, focus):
-    if before.window != after.window or before.title != after.title or before.size != after.size:
-        raise Refused("Window changed. Request a fresh action.")
+def verify_target(before, after, action, ui_pid, focus, stable_field=False, live_control=False):
+    if before.window != after.window or before.size != after.size:
+        raise Refused("Focus left the approved window. No input was sent.")
+    if before.title != after.title and not stable_field:
+        raise Changed("The title changed in the same window.")
     _, active = target_details(after, action, ui_pid)
     if active != focus:
-        raise Refused("Keyboard focus changed.")
+        raise Changed("Keyboard focus changed.")
     if action["action"] in POINT:
         point = before.location(before.point(action))
-        if difference(visible_area(before.image, point), visible_area(after.image, point)) > 2:
+        if not live_control and difference(visible_area(before.image, point), visible_area(after.image, point)) > 2:
             raise Changed("The area under the pointer changed.")
-    elif difference(before.image, after.image) > 1.2:
+    elif not stable_field and action["action"] not in ("navigate", "shortcut") and difference(before.image, after.image) > 1.2:
         raise Changed("The screen changed before input.")
 
 
@@ -470,17 +611,60 @@ def input_held():
     return any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (1, 2, 4, 16, 17, 18, 91, 92))
 
 
-def dispatch(action, screen, approved, check, request=""):
+def keep_hover(handle, point):
+    """Refresh only an agent-owned hover. Never chase the user or issue a click."""
+    x, y = point
+    other = (x + 1, y)
+    if (foreground() != handle or tuple(pyautogui.position()) != point or input_held()
+            or not pyautogui.onScreen(*other) or root_at(point) != handle or root_at(other) != handle):
+        return False
+    pyautogui.moveTo(*other, _pause=False)
+    # Give the browser a render frame so Windows cannot merge the two moves.
+    time.sleep(.032)
+    if foreground() != handle or tuple(pyautogui.position()) != other or input_held():
+        return False
+    pyautogui.moveTo(*point, _pause=False)
+    return True
+
+
+def submit_address(field, requested, guard):
+    """Dismiss Chrome's inline completion without authorizing a suggested URL."""
+    def read():
+        guard()
+        if not field.has_keyboard_focus():
+            raise Refused("The address bar lost focus before submission.")
+        return field.iface_value.CurrentValue
+
+    # Only a bare HTTPS origin and its root slash represent the same request.
+    # Preserve every character of explicit paths, query strings and fragments.
+    origin = "https://" + urlsplit(requested).netloc
+    allowed = {origin, origin + "/"} if requested in (origin, origin + "/") else {requested}
+    current = read()
+    if current not in allowed:
+        # Chrome normally highlights just the suggested suffix. Delete dismisses
+        # it without accepting the suggestion or editing browser history.
+        prefix = origin + "/" if requested == origin else requested
+        if not current or not current.startswith(prefix) or read() != current:
+            raise Refused("The address changed before submission.")
+        pyautogui.press("delete", _pause=False)
+        time.sleep(.06)
+    if read() not in allowed:
+        raise Refused("Chrome still shows a different address. Nothing was submitted.")
+    pyautogui.press("enter")
+
+
+def dispatch(action, screen, approved, check, confirm_live=None):
     """One prevalidated action. New actions cannot inherit a prior approval."""
-    name = checked(action)["action"]
-    if name not in REVIEW | {"move", "chrome"}:
+    action = checked(action)
+    name = action["action"]
+    if name not in REVIEW | {"move", "chrome", "shortcut"}:
         raise Refused("This action has no Windows executor.")
-    if name in REVIEW and not approved and not requested_home(action, request):
+    if name in REVIEW and not approved:
         raise Refused("This action requires a one-time approval.")
 
     def guard():
         check()
-        if name not in OPEN and foreground() != screen.window:
+        if name != "chrome" and foreground() != screen.window:
             raise Refused("Focus left the approved window.")
         if input_held():
             raise Refused("Release mouse buttons and modifier keys, then try again.")
@@ -488,12 +672,28 @@ def dispatch(action, screen, approved, check, request=""):
             raise Refused("The target is no longer visible.")
         pyautogui.failSafeCheck()
 
-    if name in OPEN:
+    if name == "chrome":
         path = chrome_path()
         guard()
-        flags = ["--incognito", "--new-window"] if name == "incognito" else []
-        url = action.get("value") if name != "chrome" else None
-        subprocess.Popen([path, *flags, url or "about:blank"])
+        subprocess.Popen([path, "about:blank"])
+    elif name in ("shortcut", "navigate"):
+        guard()
+        if not is_chrome(screen.window):
+            raise Refused("This operation requires the active Chrome browser.")
+        field = chrome_address(screen.window)
+        guard()
+        if name == "shortcut":
+            pyautogui.hotkey(*action["value"].split("+"))
+            return
+        # Stay in the observed window and profile. Never launch another browser
+        # process for a destination or turn model text into command-line flags.
+        field.set_focus()
+        guard()
+        if not field.has_keyboard_focus():
+            raise Changed("The address bar did not receive focus.")
+        field.iface_value.SetValue(action["value"])
+        time.sleep(.12)
+        submit_address(field, action["value"], guard)
     elif name == "type":
         unicode_text(action["value"], guard)
     elif name == "enter":
@@ -502,21 +702,37 @@ def dispatch(action, screen, approved, check, request=""):
     else:
         point = screen.point(action)
         guard()
-        pyautogui.moveTo(*point, duration=.18)
+        if name == "move" and tuple(pyautogui.position()) == point:
+            keep_hover(screen.window, point)
+        elif tuple(pyautogui.position()) != point:
+            pyautogui.moveTo(*point, duration=.08, _pause=False)
         guard()
         if tuple(pyautogui.position()) != point:
             raise Refused("The pointer was moved.")
         if name == "click":
+            clicks = 2 if action.get("value")=="double" else 1
+            if confirm_live is not None:
+                if not confirm_live() or tuple(pyautogui.position()) != point:
+                    raise Changed("The live control moved or disappeared.")
+                guard()
+                if clicks==2:
+                    pyautogui.doubleClick(interval=.09)
+                else:
+                    pyautogui.click()
+                return
             # A hover can open a menu under the pointer after the user reviewed it.
             x, y = point
             region = (max(0, x-55), max(0, y-25), min(x+55, screen.size[0]), min(y+25, screen.size[1]))
             before = screen.image.crop((*screen.location(region[:2]), *screen.location(region[2:])))
             after = pyautogui.screenshot().convert("RGB")
-            after.thumbnail((1440, 1000))
+            after.thumbnail(SCREEN_LIMIT)
             after = after.crop((*screen.location(region[:2]), *screen.location(region[2:])))
             if difference(before, after) > 10 or tuple(pyautogui.position()) != point:
                 raise Changed("Hover changed the target before the click.")
             guard()
-            pyautogui.click()
+            if clicks==2:
+                pyautogui.doubleClick(interval=.09)
+            else:
+                pyautogui.click()
         elif name == "scroll":
             wheel(action["value"] == "down")

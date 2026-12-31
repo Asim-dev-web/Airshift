@@ -7,6 +7,7 @@ using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Automation;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Markup;
@@ -21,6 +22,7 @@ namespace Airshift {
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
         [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint key);
         [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hwnd, int id);
@@ -38,7 +40,8 @@ namespace Airshift {
         TextBlock state, keyState;
         IntPtr previous, barHandle, target;
         string token;
-        bool revealed, mic, busy, registered, closing, reviewing;
+        bool revealed, mic, busy, registered, closing, reviewing, manual, recording;
+        bool muteReplies;
         DateTime reviewTime, stepTime;
         string progress;
 
@@ -104,6 +107,7 @@ namespace Airshift {
             string model = Environment.GetEnvironmentVariable("AIRSHIFT_MODEL");
             if (!String.IsNullOrWhiteSpace(model)) Find<TextBox>("TextModel").Text = model;
             KeyStatus();
+            BuildPermissions();
             Click("Reveal", () => Reveal(!revealed));
             setup.Deactivated += delegate { Reveal(false); };
             Click("Start", Start);
@@ -113,14 +117,34 @@ namespace Airshift {
             }));
             Click("Settings", Settings);
             Click("Stop", () => Halt("stop"));
-            Click("Reset", () => { Halt("reset"); log.Clear(); });
+            Click("Reset", () => { Halt("reset"); log.Clear(); CollapseActivity(); GiveFocusBack(); });
             Click("Send", Submit);
             Click("TextMode", () => Mode(false));
             Click("VoiceMode", () => Mode(!mic));
+            Click("MuteReplies", () => {
+                muteReplies = !muteReplies;
+                UpdateReplyButton();
+                Send(new { op = "mute_replies", on = muteReplies });
+                GiveFocusBack();
+            });
+            Click("VoiceGate", () => {
+                manual = !manual;
+                VoiceControls(false);
+                Send(new { op = "manual", on = manual });
+                Status(manual ? "Record streams to Gemini · Click Finish to act" : "Listening for speech", false);
+                GiveFocusBack();
+            });
+            Click("RecordVoice", () => {
+                if (!recording) HideApproval();
+                CollapseActivity();
+                GiveFocusBack();
+                Send(new { op = "record", on = !recording });
+            });
             Click("History", () => {
                 var tray = Find<StackPanel>("Tray");
                 tray.Visibility = tray.IsVisible ? Visibility.Collapsed : Visibility.Visible;
                 KeepOnScreen();
+                if (busy) GiveFocusBack();
             });
             Click("Reject", () => Decide(false));
             Click("Approve", () => Decide(true));
@@ -155,12 +179,22 @@ namespace Airshift {
             }
             var handle = GetForegroundWindow();
             uint owner;
-            if (handle != IntPtr.Zero && GetWindowThreadProcessId(handle, out owner) != 0 && owner != pid)
+            if (handle != IntPtr.Zero && IsWindowVisible(handle) && !IsIconic(handle) &&
+                GetWindowThreadProcessId(handle, out owner) != 0 && owner != pid)
                 previous = handle;
+        }
+        void GiveFocusBack() {
+            var destination = previous;
+            Restore(destination);
+            bar.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ContextIdle,
+                new Action(() => {
+                    if (!reviewing && command.Text.Length == 0 && GetForegroundWindow() == barHandle
+                        && destination == previous) Restore(destination);
+                }));
         }
         void Restore(IntPtr handle) {
             uint owner;
-            if (handle != IntPtr.Zero && IsWindowVisible(handle) &&
+            if (handle != IntPtr.Zero && IsWindowVisible(handle) && !IsIconic(handle) &&
                 GetWindowThreadProcessId(handle, out owner) != 0 && owner != pid)
                 SetForegroundWindow(handle);
         }
@@ -190,6 +224,117 @@ namespace Airshift {
             KeyStatus();
         }
 
+        readonly Dictionary<string,string> permissions = new Dictionary<string,string>();
+        readonly Dictionary<string,Button[]> ruleButtons = new Dictionary<string,Button[]>();
+        static readonly string[] modes = { "allow", "ask", "block" };
+        static readonly string[] modeLabels = { "Allow", "Allow", "Block" };
+        static readonly string[] presets = { "PresetAsk", "PresetDaily", "PresetChat", "PresetBlock" };
+        static readonly string[] presetLabels = { "Ask first", "Everyday", "Automatic", "Block all listed" };
+
+        void BuildPermissions() {
+            AddRule("windows", "Windows & tabs", "Launch Chrome, use browser shortcuts and maximize.");
+            AddRule("navigate", "Open websites", "HTTPS homepages in regular or private Chrome.");
+            AddRule("clicks", "Screen clicks", "Use the mouse in Explorer, browsers and other apps. Detected deletion clicks ask.");
+            AddRule("focus", "Focus text fields", "Click a recognized, non-password input.");
+            AddRule("profile", "Profiles", "Open account menus and select a viewer profile.");
+            AddRule("browse", "Browsing controls", "Use recognized menus, pagination and playback controls.");
+            AddRule("captions", "Caption controls", "Recognized subtitle menus and caption toggles.");
+            AddRule("search", "Web searches", "Type and submit short queries in search fields.");
+            AddRule("compose", "Type chat messages", "Fill empty chat boxes on trusted sites.");
+            AddRule("send", "Send chat messages", "Submit the exact message Airshift just typed.");
+            AddRule("notepad", "Blank Notepad tabs", "Open Notepad or write an unsaved note in a new tab.");
+            AddRule("media", "Downloads media", "Find requested videos in Downloads and open one in VLC.");
+            AddRule("files", "Files & editors", "Create a new saved draft or open a code editor.", true);
+            AddRule("other", "Other actions", "Input outside the named categories. Deletion clicks have a separate confirmation.", true);
+            for (int i = 0; i < presets.Length; i++) {
+                int preset = i;
+                Click(presets[i], () => SetPreset(preset));
+            }
+            Click("ManagePermissions", () => {
+                Find<ScrollViewer>("SetupPage").Visibility = Visibility.Collapsed;
+                Find<Grid>("PermissionsPage").Visibility = Visibility.Visible;
+                Find<ScrollViewer>("RulesScroll").ScrollToTop();
+                Find<Button>("PresetChat").Focus();
+            });
+            Click("ApplyPermissions", () => {
+                if ((permissions["compose"] == "allow" || permissions["send"] == "allow") &&
+                    String.IsNullOrWhiteSpace(Find<TextBox>("ChatSites").Text)) {
+                    Find<TextBlock>("RuleSummary").Text = "Enter a chat domain or block automatic chat.";
+                    Find<TextBox>("ChatSites").Focus();
+                    return;
+                }
+                RefreshPermissions();
+                Find<Grid>("PermissionsPage").Visibility = Visibility.Collapsed;
+                Find<ScrollViewer>("SetupPage").Visibility = Visibility.Visible;
+                Find<Button>("ManagePermissions").Focus();
+            });
+            SetPreset(2);
+        }
+        void AddRule(string key, string label, string hint, bool manual = false) {
+            var row = new DockPanel { Margin = new Thickness(0,3,0,3) };
+            var options = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(options, Dock.Right);
+            row.Children.Add(options);
+            var buttons = new Button[3];
+            for (int i = 0; i < 3; i++) {
+                string mode = modes[i];
+                var b = new Button { Content = modeLabels[i], Width = 70, FontSize = 13,
+                    Padding = new Thickness(6,7,6,7), Margin = new Thickness(4,0,0,0) };
+                AutomationProperties.SetName(b, label + " " + modeLabels[i]);
+                if (i == (manual ? 0 : 1)) b.Visibility = Visibility.Collapsed;
+                b.Click += delegate { permissions[key] = mode; RefreshPermissions(); };
+                options.Children.Add(b);
+                buttons[i] = b;
+            }
+            ruleButtons[key] = buttons;
+            var copy = new StackPanel { Margin = new Thickness(0,0,6,0) };
+            copy.Children.Add(new TextBlock { Text = label, FontWeight = FontWeights.SemiBold });
+            copy.Children.Add(new TextBlock { Text = hint, FontSize = 12, Foreground = Ink("#AEB4D2"), TextWrapping = TextWrapping.Wrap });
+            row.Children.Add(copy);
+            Find<StackPanel>("RuleRows").Children.Add(row);
+        }
+        static string PresetMode(int preset, string key) {
+            if (preset == 3) return "block";
+            if (preset == 0 || key == "files" || key == "other") return "ask";
+            if (key == "compose" || key == "send") return preset == 2 ? "allow" : "ask";
+            return "allow";
+        }
+        void SetPreset(int preset) {
+            foreach (string key in ruleButtons.Keys) permissions[key] = PresetMode(preset, key);
+            RefreshPermissions();
+        }
+        void RefreshPermissions() {
+            string label = "Custom";
+            for (int i = 0; i < presets.Length; i++) {
+                bool match = true;
+                foreach (var pair in permissions) if (pair.Value != PresetMode(i, pair.Key)) match = false;
+                Button preset = Find<Button>(presets[i]);
+                preset.Background = Ink(match ? "#473683" : "#1D2137");
+                preset.BorderBrush = Ink(match ? "#B19BFF" : "#343950");
+                if (match) label = presetLabels[i];
+            }
+            int allow = 0, block = 0;
+            foreach (var pair in ruleButtons) {
+                string current = permissions[pair.Key];
+                if (current == "allow") allow++;
+                if (current == "block") block++;
+                for (int i = 0; i < modes.Length; i++) {
+                    var b = pair.Value[i];
+                    bool active = current == modes[i] ||
+                                  (current != "block" && b.Visibility != Visibility.Collapsed && i < 2);
+                    string color = i == 0 ? "#84E3CF" : i == 1 ? "#C2B1FF" : "#FFA9BB";
+                    string fill = i == 0 ? "#153A3B" : i == 1 ? "#352C62" : "#45263C";
+                    b.Background = Ink(active ? fill : "#101325");
+                    b.Foreground = Ink(active ? color : "#9B9FB9");
+                    b.BorderBrush = Ink(active ? color : "#292E47");
+                    AutomationProperties.SetItemStatus(b, active ? "Selected" : "");
+                }
+            }
+            string summary = (permissions.Count - block) + " allowed    ·    " + block + " blocked";
+            Find<TextBlock>("RuleSummary").Text = summary;
+            Find<TextBlock>("PresetName").Text = label;
+            Find<TextBlock>("PermissionSummary").Text = summary + "    ·    Confirm detected deletions";
+        }
         void Start() {
             if (worker != null) return;
             Reveal(false);
@@ -223,7 +368,9 @@ namespace Airshift {
                 process.BeginOutputReadLine();
                 Find<Button>("Start").IsEnabled = false;
                 Find<TextBlock>("SetupStatus").Text = "Starting…";
-                Send(new { op = "start", key = KeyValue().Trim(), text = Find<TextBox>("TextModel").Text,
+                Send(new { op = "start", key = KeyValue().Trim(), permissions = permissions,
+                    deletionOnly = true, muteReplies = muteReplies,
+                    chatSites = Find<TextBox>("ChatSites").Text, text = Find<TextBox>("TextModel").Text,
                     voice = Find<TextBox>("VoiceModel").Text, textBackup = Find<TextBox>("TextBackup").Text,
                     voiceBackup = Find<TextBox>("VoiceBackup").Text });
             } catch { Disconnected(); }
@@ -293,29 +440,56 @@ namespace Airshift {
         void Halt(string op) {
             HideApproval();
             Send(new { op = op });
-            SetMic(false);
+            if (op != "reset") SetMic(false);
             Status("Stopping…", false);
+        }
+        void CollapseActivity() {
+            Find<StackPanel>("Tray").Visibility = Visibility.Collapsed;
+        }
+        void VoiceControls(bool active) {
+            recording = active;
+            Find<Button>("RecordVoice").Visibility = manual ? Visibility.Visible : Visibility.Collapsed;
+            Find<Button>("RecordVoice").Content = active ? "Finish" : "Record";
+            Find<Button>("VoiceGate").Content = manual ? "Manual" : "Auto";
         }
         void Mode(bool on) {
             if (on == mic) { if (!on) command.Focus(); return; }
-            if (on) Restore(previous);
-            Send(new { op = "mic", on = on });
+            if (on) {
+                manual = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+                CollapseActivity();
+                GiveFocusBack();
+            }
+            Send(new { op = "mic", on = on, manual = manual });
         }
         void SetMic(bool on) {
             mic = on;
+            if (!on) manual = false;
+            VoiceControls(false);
             Find<Button>("TextMode").Background = Ink(on ? "#23263F" : "#56419B");
             Find<Button>("VoiceMode").Background = Ink(on ? "#23615E" : "#23263F");
             Find<Border>("Listening").Visibility = on ? Visibility.Visible : Visibility.Collapsed;
             Find<Button>("Send").Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+            Find<Button>("MuteReplies").Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+            UpdateReplyButton();
             command.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
             if (!on && bar.IsActive) command.Focus();
+        }
+        void UpdateReplyButton() {
+            var button = Find<Button>("MuteReplies");
+            button.Content = muteReplies ? "\uE74F" : "\uE767";
+            button.Foreground = Ink(muteReplies ? "#FFB3C2" : "#91E5E1");
+            button.Background = Ink(muteReplies ? "#352034" : "#23263F");
+            string label = muteReplies ? "Unmute Airshift's replies" : "Mute Airshift's replies";
+            AutomationProperties.SetName(button, label);
+            button.ToolTip = label;
         }
         void Submit() {
             if (mic || String.IsNullOrWhiteSpace(command.Text)) return;
             string text = command.Text.Trim();
             command.Clear();
             HideApproval();
-            Restore(previous);
+            CollapseActivity();
+            GiveFocusBack();
             Record("You   " + text);
             Send(new { op = "text", text = text });
         }
@@ -345,6 +519,7 @@ namespace Airshift {
                     break;
                 case "busy":
                     busy = true;
+                    CollapseActivity();
                     Find<TextBlock>("ViewCount").Text = "Sharing screen";
                     Status((bool)message["voice"] ? "Hearing your request…" : "Reading the screen…", false);
                     break;
@@ -363,14 +538,38 @@ namespace Airshift {
                     break;
                 case "mic":
                     SetMic((bool)message["on"]);
-                    if (!busy) Status(mic ? "Voice ready   ·   Speak to begin" : "Text ready", false);
+                    if (!busy) Status(!mic ? "Text ready" : manual ? "Record streams to Gemini · Click Finish to act" :
+                                      "Speak to begin · Click Auto for manual recording", false);
                     break;
+                case "level":
+                    if (mic) {
+                        Find<TextBlock>("MicState").Text = text;
+                        var grid = (Grid)Find<Border>("MicLevel").Parent;
+                        int level = Convert.ToInt32(message["level"]);
+                        grid.ColumnDefinitions[0].Width = new GridLength(level, GridUnitType.Star);
+                        grid.ColumnDefinitions[1].Width = new GridLength(100-level, GridUnitType.Star);
+                    }
+                    break;
+                case "recording": VoiceControls((bool)message["on"]); break;
+                case "focus_browser":
+                    // The worker identifies a single newly created Chrome window.
+                    // The bar can hand off foreground rights while it still owns them.
+                    if (busy && !reviewing && GetForegroundWindow() == barHandle && command.Text.Length == 0)
+                        Restore(new IntPtr(Convert.ToInt64(message["handle"])));
+                    break;
+                case "refocus":
+                    if (!reviewing && GetForegroundWindow() == barHandle && command.Text.Length == 0) {
+                        CollapseActivity();
+                        GiveFocusBack();
+                    }
+                    break;
+                case "timing": Record(text); break;
                 case "status": Status(text, false); Record(text); break;
                 case "result":
                     Status(text, false);
                     Record("Airshift   " + text);
                     Find<TextBlock>("ViewCount").Text = "";
-                    if (text.Length > 68) { Find<StackPanel>("Tray").Visibility = Visibility.Visible; KeepOnScreen(); }
+                    // Keep the compact bar in place. Full replies are in Activity and the status tooltip.
                     break;
                 case "review": ShowApproval(message); break;
                 case "dismiss": if ((string)message["token"] == token) HideApproval(); break;

@@ -1,6 +1,6 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Airshift"
-        Width="828" Height="686" MinWidth="700" MinHeight="540" WindowStartupLocation="CenterScreen"
+        Width="856" Height="806" MinWidth="740" MinHeight="560" WindowStartupLocation="CenterScreen"
         Background="#0A0C17" Foreground="#F1F1FE" FontFamily="Segoe UI" FontSize="14"
         UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
   <Window.Resources>
@@ -84,9 +84,10 @@
       <Geometry x:Key="Mark">M 1,29 L 18,2 Q 20,-1 22,2 L 36,29 L 24,23 L 20,13 L 15,23 Z M 8,33 L 26,26 L 17,34 Z</Geometry>
     </ResourceDictionary>
   </Window.Resources>
-  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+  <Grid>
+  <ScrollViewer Name="SetupPage" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
     <Grid>
-      <Grid.RowDefinitions><RowDefinition Height="148"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+      <Grid.RowDefinitions><RowDefinition Height="165"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
       <Grid ClipToBounds="True">
         <Canvas Name="Orbit" IsHitTestVisible="False"/>
         <StackPanel VerticalAlignment="Center" Margin="34,0">
@@ -145,7 +146,21 @@
             <TextBlock Style="{StaticResource Sub}" Margin="0,10,0,0" Text="Separate fallback IDs with commas. Airshift tries them in order if a model is unavailable."/>
           </StackPanel>
         </Border>
-        <TextBlock Style="{StaticResource Sub}" Margin="3,15,3,8" Text="During tasks, Gemini receives your primary screen, including Incognito, and your command. Voice sends audio when you speak. Verified Chrome controls and supported homepages can open automatically."/>
+        <Border Style="{StaticResource Panel}" Margin="0,12,0,0" Background="#171A31" BorderBrush="#39395D">
+          <DockPanel>
+            <Button DockPanel.Dock="Right" Name="ManagePermissions" Content="Customize    →" VerticalAlignment="Center" Margin="12,0,0,0"/>
+            <StackPanel>
+              <StackPanel Orientation="Horizontal">
+                <TextBlock Text="Auto-permissions" FontSize="16" FontWeight="SemiBold"/>
+                <Border Background="#2D2950" CornerRadius="6" Padding="9,3" Margin="10,0,0,0">
+                  <TextBlock Name="PresetName" Foreground="#D4C8FF" FontWeight="SemiBold" FontSize="12"/>
+                </Border>
+              </StackPanel>
+              <TextBlock Name="PermissionSummary" Style="{StaticResource Sub}" Margin="0,6,0,0"/>
+            </StackPanel>
+          </DockPanel>
+        </Border>
+        <TextBlock Style="{StaticResource Sub}" Margin="3,15,3,8" Text="Gemini receives your command, primary screen and inspected page text, including in Incognito. Voice sends audio when you speak. These permissions control actions, not screen sharing."/>
         <DockPanel LastChildFill="False" Margin="0,6,0,0">
           <Button Name="Start" DockPanel.Dock="Right" Style="{StaticResource Primary}" Padding="27,12" FontSize="15" Content="Start Airshift    →"/>
           <Button Name="Demo" Content="Notepad demo" Background="Transparent" VerticalAlignment="Center"/>
@@ -154,4 +169,44 @@
       </StackPanel>
     </Grid>
   </ScrollViewer>
+  <Grid Name="PermissionsPage" Visibility="Collapsed" Margin="28,15,28,15">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <StackPanel>
+      <DockPanel>
+        <Border DockPanel.Dock="Right" CornerRadius="7" Background="#21213B" VerticalAlignment="Center" Padding="11,5">
+          <TextBlock Foreground="#BEB4F5" Text="THIS SESSION" FontSize="11" FontWeight="SemiBold"/>
+        </Border>
+        <TextBlock Text="Auto-permissions" FontSize="27" FontWeight="SemiBold"/>
+      </DockPanel>
+      <TextBlock Style="{StaticResource Sub}" Margin="0,4,0,13" Text="Choose a preset or adjust individual actions. Text and voice use the same rules."/>
+      <UniformGrid Rows="1" Columns="4" Margin="0,0,-7,13">
+        <Button Name="PresetAsk" Visibility="Collapsed" Content="Ask first" Margin="0,0,7,0"/>
+        <Button Name="PresetDaily" Visibility="Collapsed" Content="Everyday" Margin="0,0,7,0"/>
+        <Button Name="PresetChat" Content="Automatic" Margin="0,0,7,0"/>
+        <Button Name="PresetBlock" Content="Block all listed" Margin="0,0,7,0"/>
+      </UniformGrid>
+    </StackPanel>
+    <ScrollViewer Grid.Row="1" Name="RulesScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+      <StackPanel Margin="0,0,6,0">
+        <Border Style="{StaticResource Panel}" Padding="15,6">
+          <StackPanel Name="RuleRows"/>
+        </Border>
+        <Border Style="{StaticResource Panel}" Padding="15,12" Margin="0,10,0,0">
+          <StackPanel>
+            <DockPanel>
+              <TextBlock Text="Trusted chat sites" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,14,0"/>
+              <TextBox Name="ChatSites" Text="gemini.google.com, claude.ai" AutomationProperties.Name="Trusted chat domains" MaxLength="1024"/>
+            </DockPanel>
+            <TextBlock Style="{StaticResource Sub}" Margin="0,7,0,0" Text="Use exact domains separated by commas. Auto-send can deliver model-written text to the active conversation on these sites. Subdomains need their own entry."/>
+          </StackPanel>
+        </Border>
+        <TextBlock Style="{StaticResource Sub}" Margin="3,7,4,0" Text="Airshift asks before clicks it identifies as deletion. Block disables an action."/>
+      </StackPanel>
+    </ScrollViewer>
+    <DockPanel Grid.Row="2" Margin="0,12,0,0">
+      <Button DockPanel.Dock="Right" Name="ApplyPermissions" Style="{StaticResource Primary}" Content="Back to setup    →" Padding="20,10"/>
+      <TextBlock Name="RuleSummary" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,15,0" Foreground="#BCBFD7"/>
+    </DockPanel>
+  </Grid>
+  </Grid>
 </Window>

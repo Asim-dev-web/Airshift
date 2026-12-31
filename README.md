@@ -6,20 +6,59 @@ Airshift is a Windows desktop assistant. The WPF bar controls a Python session t
 
 1. Double-click **Launch Airshift.cmd** on a 64-bit Windows PC with Python 3.11 or newer, the Windows .NET Framework 4.x compiler and Chrome. The launcher sets up a private Python environment and builds the WPF application. Close an existing Airshift session before relaunching.
 2. Enter a Gemini API key or set `GEMINI_API_KEY` before launch. **Show** reveals the key until the setup window loses focus. The key and model edits last for this session. Start opens the floating bar. The first model request checks the key with Google.
-3. Drag the Airshift symbol to keep the bar clear of the target. Use the primary monitor. Bring the desired app to the foreground before entering a command.
-4. In **Text**, try “Open Chrome and search for the James Webb telescope.” Follow up with “Click the first result.” In **Voice**, speak after the listening indicator appears. Headphones help prevent speaker feedback. Choose **Text** to turn off microphone input.
-5. Inspect the target, text or URL when prompted. **Allow once** permits a single action. **Decline and stop** cancels it. An approval expires after 60 seconds. Airshift can scroll a Chrome document and point at a result without a prompt. Opening a page link, clicking an unknown control, typing, pressing Enter and scrolling outside Chrome require review.
-6. Press **F8** or click **Stop** to drop a task, silence output and turn off the microphone. Already completed actions remain in effect. A new instruction interrupts the current request and carries recent context into the next one. **Activity → Clear context** starts fresh. The gear ends the session and returns to setup.
+3. Drag the Airshift symbol to position the compact bar on your primary monitor. You can ask Airshift to open a website while Chrome is closed. If the bar still has focus after submission, Airshift can plan an app launch without capturing the bar or typing into it. For work in an existing window, Airshift tries to restore that window first.
+4. In **Aa** (text), try “Open Chrome and search for the James Webb telescope.” Follow up with “Click the first result.” For hands-free use, click the microphone and wait for **Listening**. In a noisy room, hold **Shift** while clicking it for Manual mode. Choose **Aa** to turn off microphone input. Hover over the status for a full reply or open **Activity** to see earlier replies.
+5. Inspect the target, text or URL when prompted. **Allow once** permits a single action. **Decline and stop** cancels it. An approval expires after 60 seconds. Review your choices under **Auto-permissions → Customize** before starting.
+6. Press **F8** or click **Stop** to drop a task, silence output and turn off the microphone. Already completed actions remain in effect. A new typed or spoken command interrupts the current request and carries recent context into the next one. **Activity → Clear context** starts fresh and keeps your input mode. The gear ends the session and returns to setup.
 
-## Chrome and Incognito
+## Voice controls
 
-Try “Open Chrome in Incognito and go to YouTube.” Airshift can open the site directly in a new private window and check Chrome’s Incognito badge and address. Incognito is a Chrome browsing mode. The active screen, including private windows, is still shared with Gemini while a task runs.
+Use the speaker button in Voice mode to mute Airshift's replies. It leaves the microphone on, and written answers stay in Activity. The choice lasts until you close Airshift.
 
-Airshift can move the pointer, maximize a window, open blank Chrome tabs, and focus the address bar or open the menu when Windows identifies the native Chrome control. It can open an explicitly named YouTube, Google, GitHub or Wikipedia homepage without a prompt.
+**Auto** starts a request after detecting sustained speech. The meter shows local input activity. Each request includes a short audio lead-in. Pause for about a second to finish speaking. The microphone stays ready for follow-ups while Airshift acts. Speak a correction or follow-up to interrupt the current task. Automatic detection pauses while Airshift plays a spoken reply and briefly afterward to avoid picking up its own voice. **F8** stops a task immediately.
 
-With Chrome active, try “Maximize the window and then search for notyourtype.” Airshift verifies the window size and searches in the same tab, including in Incognito. Google and YouTube have search shortcuts. You can name either provider explicitly. A search from a blank tab defaults to Google. On other sites, Airshift looks for the site's own search field.
+**Manual** is useful for long pauses, quiet voices or background conversations. Click **Record** to start streaming audio and screen frames to Gemini, speak, then click **Finish** to let Airshift act. A manual command can replace a running task. Click the **Auto** or **Manual** button to switch modes. Switching during speech discards the unfinished request locally. Audio already streamed cannot be recalled. Neither mode can tell speakers apart.
+
+## Auto-permissions
+
+The dashboard lets you choose **Allow**, **Ask** or **Block** for each category before Start. Changes apply to both voice and text, including fallback models. Use the gear to stop and review settings. Closing the app resets the choices. The activity log shows automatic website decisions.
+
+| Preset | What happens |
+| --- | --- |
+| Ask first | Reviews all listed actions individually. |
+| Everyday | Allows ordinary window controls, public HTTPS homepages, recognizable search fields, profile selection, playback controls, blank Notepad tabs and requested Downloads videos. Chat still asks. |
+| Trusted chat (default) | Adds automatic typing and sending of simple messages on the exact chat domains listed below. |
+| Block all listed | Stops the task when a listed action is requested. Screen observation, link inspection, pointing and scrolling in Chrome stay available. |
+
+**Trusted chat** starts with `gemini.google.com` and `claude.ai`. Check the editable list before starting. To review just the final send, set **Type chat messages** to Allow and **Send chat messages** to Ask. To restrict other operations, set **Sensitive or unknown** to Block. Saving a file and launching a code editor still require review.
+
+Trust is scoped to the active conversation on that site, including signed-in and private windows. Subdomains require their own entries. Any conversation on a trusted site can receive model-written messages. Only trust sites and conversations where this is acceptable. Automatic actions may still be mistaken. Websites control their labels and can attach unexpected behavior to a field or button.
+
+For automatic typing, Airshift checks the active Chrome document, input role, field label and empty value. For Enter or a recognized Send button, it also checks the exact recorded text, field, page and window. The one-use record is discarded after a submission attempt or intervening input. Unrelated Enter presses, suspicious content, links with query parameters and unrecognized buttons fall back to the sensitive or unknown rule. Some sites hide their input labels or contents, so automatic recognition can fail. The rules are local and do not let the model grant itself access. They control actions independently of screenshot and audio sharing.
+
+**Page clicks** is enabled in Everyday and Trusted chat. It lets Airshift follow HTTPS results and click identified page controls, including recent items and language options. Detected deletion requests go to Sensitive or unknown. Websites can mislabel controls. Automatic clicks can change data, make purchases or trigger a deletion that Airshift cannot identify. Use Ask first on sensitive sites. Unidentified areas, unverified pages, direct address entry and dedicated controls such as chat sends retain their own checks.
+
+**Profiles** covers named viewer tiles. **Browsing controls** covers menus, pagination and playback. Airshift checks a named control before and after hover and again before clicking, so changing video pixels alone need not interrupt a click.
+
+## Browser controls and privacy
+
+Try “Open Chrome in Incognito and go to YouTube.” Gemini decides how to achieve the goal from the latest screen, request and prior results. It can launch a blank Chrome tab, use the mouse and keyboard, maximize the active window or propose a complete HTTPS address. Airshift opens an approved address in the active tab. The Open websites rule covers plain HTTPS homepages and simple entry paths on trusted chat sites. Check the destination and the browser mode before approving other links.
+
+The browser keyboard tool accepts only Ctrl+L, Ctrl+T, Ctrl+N, Ctrl+Shift+N and Ctrl+F in a verified Chrome window. Airshift can report whether Chrome's Incognito badge is visible. The model interprets this observation and decides how to proceed. It can make mistakes. Incognito windows still appear in screenshots shared with Gemini.
+
+For “Maximize this window and search for whales,” the model chooses each step, including where to search. A request to find or compare items can use screenshots, links or both. The local engine validates inputs, handles permissions, blocks repeats and honors Stop.
+
+## Notes and local videos
+
+Ask for a count in a Notepad tab to create an unsaved note. Airshift checks the executable, foreground editor and blank contents, then reads the text back. A request to save a file uses the separate file rule.
+
+For a video, name the series or title and say Downloads. Airshift searches that folder for matches and sends the matching relative names and temporary IDs to the model so it can choose the episode. The tool skips reparse points, limits search depth to five levels and returns up to 100 matches. It rechecks the file before launching VLC from Program Files. An audio preference depends on the available tracks and their metadata. It does not verify the spoken language. Ordinary session screenshots can still show local file information.
 
 ## How Airshift checks each step
+
+The model receives playback evidence across views. Airshift distinguishes audio and subtitle selections using group labels, column headings and checked states. A hidden menu does not erase the last observation for the same player. If a player exposes no reliable selection, the assistant should report what it cannot verify. On a verified top-level Chrome page, a blank video background can use the Page clicks rule. An ambiguous target or a changed page can still stop input.
+
+**Activity** shows the requested operation and the reason for a review. Live timings separate local input, waiting for a fresh frame and screen checks with upload. Model thinking, speech and network delays also affect total elapsed time.
 
 Airshift sends one action at a time. After a click, scroll or keystroke it checks a fresh screen. It can wait for a page to settle, point again when a target moved before the click, or stop if repeated attempts make no progress. An unchanged screen can also mean a delayed submission. Airshift treats an issued click differently from one it skipped before sending input.
 
@@ -27,13 +66,35 @@ In Chrome, Windows accessibility data helps distinguish links in repeated lists.
 
 Some pages expose only part of their content to Windows. Airshift samples up to 65 distinct HTTPS links from the first 180 accessible link elements. It can also use ordinary screen coordinates. Counts and grouping are estimates, and a comparison only covers observed results.
 
+Airshift looks for the scrolling panel that contains a selected link. If Windows cannot identify a panel it tries the link's column. For a specific item or number, Gemini can use `find_text` to bring an accessible label into view without clicking it. The model then reads the displayed value. A page that loads content only while scrolling may take several steps. Progress permits more scrolling. An expired reference triggers a fresh inspection and another selection. Airshift never reuses the position of an expired link as a substitute.
+
+Submitting a command collapses Activity and returns focus to the target window. Switching applications still stops pending input. To keep a temporary menu visible after pointing, Airshift can move the pointer a pixel and back about every 0.65 seconds for up to 36 seconds. Moving the pointer yourself or changing windows interrupts the refresh. Automatic caption clicks require a recognized control that still matches the target at dispatch. Unfamiliar controls may need approval.
+
+While a text model is deciding, Airshift samples the same foreground window locally about every 0.85 seconds. It checks for changes before acting and sends the next observation on the next step. **Activity** shows the model's proposed action and view, pointer coordinates, successful dispatch labels where available, automatic permissions and skipped actions. A proposal is not proof that the click ran. Activity also separates observation time from model latency and shows provider failures. A successful decision resets the consecutive text failure budget.
+
+Opening a search panel can focus a field that carries only a placeholder. Airshift checks the empty field that appeared on the same site and remembers its identity for the next input. A live query may add the exact text to the page URL without invalidating search submission. The rule still checks the field, value, tab contents and site. This exception does not apply to chat messages.
+
+The model can receive selected, pressed and checked states, the previous click's label and coordinates, and alternate controls after a blocked repeat. After two rejected repeat clicks, a text decision must reconsider the next action before completing. Three repeated proposals can still stop the task. No alternative is clicked automatically by the repeat guard. When a terminal, desktop or taskbar has focus, Airshift can use a separate browser or editor action without typing into that surface.
+
+See [test notes](QA.md) and [sanitized model traces](tests/session-traces.json) for actual examples. These are static test artifacts. Normal sessions do not write these traces to disk.
+
+When typing another generated message in a recognized chat field, Airshift can require an exact excerpt from the visible reply. It checks that excerpt again after approval. This helps catch invented replies, but cannot prove who wrote the text or that the model interpreted it correctly. Review both the recipient and the proposed message before allowing it. Some custom editors do not expose their field or reply to Windows.
+
+## Drafts and editors
+
+Line breaks and tabs are supported in a file draft. Airshift normalizes Windows line endings. Keyboard typing remains single-line to prevent unexpected submissions. If a model tries to type multiple lines directly, Airshift asks it to propose a draft instead.
+
+Try “Create hello.py in VS Code with a Hello World example. Do not run it.” Review the proposed filename, content and editor. A one-time approval lets Airshift create a new UTF-8 file under `%USERPROFILE%\Documents\Airshift Drafts`. Only plain filenames in supported text and source formats are accepted. Airshift checks the saved bytes and can open the file in VS Code or Notepad. The file tool never overwrites files or runs their contents. Saving and opening are separate outcomes. If the editor fails to open, check the folder before retrying.
+
 ## Models and screen sharing
 
 Typed tasks use `gemini-3.5-flash-lite` with `gemini-3.1-flash-lite` as fallback. Each step sends a fresh image with the request and recent actions. Voice tasks use `gemini-4-live` with `gemini-live-1` as fallback. The microphone uses local voice activity detection. Spoken audio goes directly to the Live API, and Gemini's returned input transcript supports follow-ups. Each voice turn opens a Live connection and shares frames at up to one per second. Airshift suspends screenshot streaming for permission review and stops it when the task ends.
 
-Use a screen with demo content. Screenshots include the primary monitor, including other visible windows and notifications. Airshift masks its own panels. Text steps can include both the previous and current screenshots. During Chrome inspections and scrolling, Gemini can also receive link labels, list positions and nearby numbers, including from offscreen items. The app holds recent conversation and audio in memory. A fallback can receive the current request, including buffered speech, recent steps and a fresh screenshot. The next model can also be subject to project quota. See [Gemini API terms](https://aistudio.google.com/docs/terms) and [rate limits](https://aistudio.google.com/docs/rate-limits).
+Use a screen with demo content. Screenshots include the primary monitor, including other visible windows and notifications. Airshift masks its own panels. Text steps can include both the previous and current screenshots. During Chrome inspections and scrolling, Gemini can also receive matching text labels, link labels, list positions and nearby numbers, including from offscreen items. The app holds recent conversation and audio in memory. A fallback can receive the current request, including buffered speech, recent steps and a fresh screenshot. If Live disconnects after a possible click, submission or file action, Airshift stops for you to check the result before continuing. The next model can also be subject to project quota. See [Gemini API terms](https://aistudio.google.com/docs/terms) and [rate limits](https://aistudio.google.com/docs/rate-limits).
 
-Tasks pause for clarification or end after a model result, an error, 24 actions or four minutes. One speech segment lasts up to 45 seconds. Changing the focused window can stop an action. The model interprets screenshots and may misidentify a target or outcome.
+Gemini can also receive visible Chrome control labels, roles, positions and focus information. When the model tries to finish after the first screen, Airshift may check once for related offscreen headings and share matches. After text entry or a label lookup, Gemini can receive short excerpts of visible page text. This includes personal content on a signed-in page. Close sensitive tabs and keep credentials off screen.
+
+Tasks pause for clarification or end after a model result, an error, 36 action attempts or four minutes. Up to eight fresh attempts can recover a moved or missing target. Repeated actions, old frames and lack of progress have separate limits. One speech segment lasts up to 45 seconds. Changing the focused window can stop an action. The model interprets screenshots and may misidentify a target or outcome.
 
 ## Run the offline demo
 
