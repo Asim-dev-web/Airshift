@@ -24,14 +24,32 @@ from controls import Refused
 _snapshots = count(1)
 
 
+def raw_address(handle):
+    """Read the toolbar address, or the active document URL in fullscreen or app mode."""
+    try:
+        return controls.chrome_address(handle).iface_value.CurrentValue
+    except (Refused, COMError, NoPatternInterfaceError, AttributeError, TypeError):
+        pass
+    try:
+        browser = Desktop(backend="uia").window(handle=handle).wrapper_object()
+        for page in browser.descendants(control_type="Document"):
+            if (page.element_info.automation_id == "RootWebArea" and page.is_visible()):
+                url = page.iface_value.CurrentValue
+                if url and origin(url):
+                    return url
+    except (COMError, NoPatternInterfaceError, AttributeError, TypeError):
+        pass
+    raise Refused("Could not identify Chrome's address bar or page URL.")
+
+
 def address(handle):
-    value = controls.chrome_address(handle).iface_value.CurrentValue
+    value = raw_address(handle)
     return value if "://" in value else "https://" + value
 
 
 def control_page(handle, item, *, root=False):
     """Never infer HTTPS from a shortened address for automatic grants."""
-    raw = controls.chrome_address(handle).iface_value.CurrentValue
+    raw = raw_address(handle)
     unknown = "unverified:" + raw
     for _ in range(40):
         if not root:
@@ -55,7 +73,10 @@ def control_page(handle, item, *, root=False):
         if raw.removeprefix("https://").rstrip("/") in (short, short.removeprefix("www.")):
             return url
         # A search-as-you-type update can land between the two reads.
-        fresh = controls.chrome_address(handle).iface_value.CurrentValue
+        try:
+            fresh = raw_address(handle)
+        except Refused:
+            return unknown
         if (fresh != raw and fresh.removeprefix("https://").rstrip("/") in (short,short.removeprefix("www."))
                 and item.iface_value.CurrentValue == url):
             return url
@@ -279,7 +300,11 @@ def _hit_control(handle, point):
                             name = "Possible deletion " + name
                             break
                         parent = parent.parent()
-                target = Target(role, name, rid, control_page(handle, item), url, picker)
+                try:
+                    page = control_page(handle, item)
+                except Refused:
+                    page = ""
+                target = Target(role, name, rid, page, url, picker)
                 if role not in ("Image", "Text", "ListItem", "Group", "Custom"):
                     return target
                 if not fallback or (picker and not fallback.picker):
@@ -302,14 +327,17 @@ def _hit_control(handle, point):
                     return None
                 if candidate:
                     info = candidate.element_info
-                    if control_page(handle,candidate)!=page:
+                    try:
+                        if control_page(handle,candidate)!=page:
+                            return None
+                    except Refused:
                         return None
                     url = candidate.iface_value.CurrentValue if info.control_type=="Hyperlink" else ""
                     return Target(info.control_type,media_label(candidate,info.name.strip()),
                                   tuple(info.element.GetRuntimeId()),page,url)
                 return Target("Document", "", rid, page)
         return fallback
-    except (COMError, NoPatternInterfaceError, AttributeError, TypeError, RuntimeError):
+    except (COMError, NoPatternInterfaceError, AttributeError, TypeError, RuntimeError, Refused):
         return None
 
 
@@ -409,7 +437,7 @@ def visible_controls(handle, check, deadline=None, *, matches=None):
     nodes = page.descendants()
     # Portals and onboarding dialogs often mount at the end of a large document.
     tail = min(80, len(nodes))
-    for item in nodes[-tail:] + nodes[:min(500-tail, len(nodes)-tail)]:
+    for item in nodes[-tail:] + nodes[:min(620-tail, len(nodes)-tail)]:
         check()
         if deadline and time.monotonic() >= deadline:
             break
@@ -475,9 +503,15 @@ def visible_controls(handle, check, deadline=None, *, matches=None):
                         row["empty"] = edit_value(item) == ""
                     except (COMError, NoPatternInterfaceError):
                         pass
-            if role in ("Button","MenuItem","Hyperlink") and re.fullmatch(
-                    r"skip(?: for now| tour| intro| setup)?|not now|maybe later|dismiss",label,re.I):
-                row["dismiss"] = True
+            if role in ("Button","MenuItem","Hyperlink"):
+                if re.fullmatch(
+                        r"skip(?: for now| tour| intro| setup)?|not now|maybe later|dismiss|"
+                        r"skip\s+(?:ad|ads|advertisement|video ad|this ad)(?:\s+in\s+\d+)?|"
+                        r"skip\s+in\s+\d+|close\s+(?:ad|advertisement)|no thanks",label,re.I):
+                    row["dismiss"] = True
+                if re.fullmatch(r"skip(?:\s+(?:ad|ads|advertisement|video ad|this ad))?(?:\s+in\s+\d+)?|"
+                                r"close\s+(?:ad|advertisement)",label,re.I):
+                    row["ad_skip"] = True
             results.append(row)
         except (COMError, NoPatternInterfaceError):
             continue
@@ -487,14 +521,14 @@ def visible_controls(handle, check, deadline=None, *, matches=None):
     # lower viewport even when toolbar actions fill the first 38 positions.
     results.sort(key=lambda r: (not r.get("topic_match"), not r.get("dismiss"), not r.get("focused"), not r.get("setting"), r["role"] not in ("Edit", "ComboBox", "MenuItem"),
                                 r["y"], r["x"]))
-    if matches and len(results)>38:
+    if matches and len(results)>48:
         lower = sorted((r for r in results if r["role"]=="Hyperlink" and r["y"]>=650),
                        key=lambda r:-r["y"])[:6]
         for row in lower:
-            if row not in results[:38]:
+            if row not in results[:48]:
                 results.remove(row)
-                results.insert(32,row)
-    return results[:38]
+                results.insert(42,row)
+    return results[:48]
 
 
 def visible_text(handle, check):

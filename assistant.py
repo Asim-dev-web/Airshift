@@ -27,7 +27,10 @@ INPUT_THREAD = ThreadPoolExecutor(max_workers=1, thread_name_prefix="windows-inp
                                   initializer=partial(pythoncom.CoInitializeEx, 0))
 OBSERVERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="accessibility",
                                initializer=partial(pythoncom.CoInitializeEx, 0))
-STOP = re.compile(r"(?:stop|cancel|abort|drop it|never mind|nevermind|stop it)[.! ]*", re.I)
+STOP = re.compile(r"(?:stop|cancel|abort|drop it|never mind|nevermind|stop it|"
+                  r"leave it|leave that|forget it|forget that|forget about it)[.! ]*", re.I)
+UNDO = re.compile(r"(?:please\s+)?(?:leave it|leave that|forget it|forget that|forget about it|"
+                  r"never mind|nevermind|undo that|put it back|go back|take it back)[.! ]*", re.I)
 LINK_TOKEN = re.compile(r"\{\{\s*link\s*(\d+)\s*\}\}",re.I)
 FOLDER_REQUEST = re.compile(r"(?:please\s+)?(?:open|go to|show(?: me)?|navigate to)\s+(?:my\s+|the\s+)?(downloads|documents|pictures|music|videos|desktop|file explorer)(?: folder)?[.! ]*",re.I)
 LAUNCH_ACTIONS = ("chrome","open_folder","open_app","taskbar_click","open_editor","create_file","write_note",
@@ -63,7 +66,7 @@ def open_folder(name):
     if name in ("explorer","file explorer"):
         os.startfile(str(Path(os.environ["SystemRoot"])/"explorer.exe"))
         return
-    path = local_media.downloads() if name=="downloads" else Path.home()/name.capitalize()
+    path = local_media.shell_folder(name)
     if not path.is_dir():
         raise Refused(f"Windows could not locate {name.capitalize()}.")
     os.startfile(str(path),"explore")
@@ -235,6 +238,12 @@ class Task:
         self.player_buttons = (0,[])
         self.opened_apps = set()
         self.media_searches = 0
+        self.dismiss_tried = set()
+        self.dismiss_candidates = []
+        self.dismiss_count = 0
+        self.rejected_count = 0
+        self.undo = None
+        self.early_launched = set()
         self.progress = Progress()
         self.capture_lock = asyncio.Lock()
         self.refresh_video = asyncio.Event()
@@ -359,6 +368,22 @@ class Task:
             if dismiss:
                 hints["possible_dismiss_buttons"] = dismiss
                 hints["overlay_hint"] = "Check whether a dialog covers the goal before using controls behind it."
+            candidates = []
+            for r in rows:
+                if r.get("dismiss") and r.get("id") and not r.get("disabled") and controls.is_chrome(view.window):
+                    label = r.get("label", "").strip()
+                    ad = r.get("ad_skip") or re.fullmatch(
+                        r"not now|maybe later|no thanks|dismiss|close\s+(?:ad|advertisement)", label, re.I)
+                    if not ad:
+                        continue
+                    key = (label.casefold(), round(r["x"] / 15), round(r["y"] / 15))
+                    if key not in self.dismiss_tried:
+                        candidates.append((key, r))
+            if candidates:
+                hints["auto_skip_available"] = True
+            self.dismiss_candidates = candidates
+        else:
+            self.dismiss_candidates = []
         if chrome:
             self.scan_feedback(view,rows,hints)
         hints["visible_controls"] = rows
@@ -562,6 +587,35 @@ class Task:
                     profile_action_observed=self.profile_seen,
                     instruction="Verify the requested service and own collection before searching. Identify a matching item by title and evidence.")
 
+    def opposite_click(self, target, view, action):
+        """Do not let a repeat-blocked model undo the action it already did."""
+        last = self.last_click
+        if not target or not last or last.get("window") != view.window or not last.get("label"):
+            return ""
+        pairs = (("upvote","downvote"),("like","dislike"),("follow","unfollow"),
+                 ("subscribe","unsubscribe"),("unmute","mute"),("play","pause"))
+        previous = last["label"].casefold()
+        current = (target.label or "").casefold()
+        x, y = action.get("x"), action.get("y")
+        for a, b in pairs:
+            if (previous.startswith(a) and current.startswith(b)) or (previous.startswith(b) and current.startswith(a)):
+                # Only nearby controls on the same row or block count as opposites.
+                if x is None or y is None or abs(x - last.get("x", -999)) > 120 or abs(y - last.get("y", -999)) > 80:
+                    continue
+                request = (self.command or self.spoken or "").casefold()
+                wanted = a if current.startswith(a) else b
+                if re.search(rf"\b{wanted}\b", request):
+                    return ""
+                return (f"{last['label']!r} was already clicked. Do not click the opposite "
+                        f"{target.label!r}. Verify the result and finish if the goal is complete.")
+        return ""
+
+    def reversal_guard(self, target, view, action):
+        try:
+            return self.opposite_click(target, view, action)
+        except Exception:
+            return ""
+
     def same_click_target(self, view, chosen, target):
         if not target:
             return False
@@ -575,13 +629,23 @@ class Task:
         part = normalized(chosen["label"])
         short,long = sorted((actual,part),key=len)
         roles = ("Image","Group","Button","MenuItem")
-        return (target.role in roles and chosen["role"] in roles and short
+        if (target.role in roles and chosen["role"] in roles and short
                 and self.targets.get(chosen.get("id"))==chosen
                 and (long.startswith(short+" ") or long.endswith(" "+short))
                 and any(key.startswith(f"{view.number}.") and r["role"] in roles
                         and abs(r["x"]-chosen["x"])<=5 and abs(r["y"]-chosen["y"])<=3
                         and normalized(r["label"])==actual
-                        for key,r in self.targets.items()))
+                        for key,r in self.targets.items())):
+            return True
+        # The same link can expose a longer label that adds a site name or
+        # snippet. Accept a strong word overlap at the same measured point.
+        a_words = set(re.findall(r"\w+", actual))
+        b_words = set(re.findall(r"\w+", part))
+        if a_words and b_words:
+            overlap = len(a_words & b_words)
+            if overlap >= 5 and overlap / min(len(a_words), len(b_words)) >= 0.6:
+                return True
+        return False
 
     def topic_guard(self,label,url=""):
         topic = topic_of(self.goal())
@@ -714,25 +778,66 @@ class Task:
         return result
 
     async def early_voice_launch(self):
-        """Execute a complete launch clause while more speech is arriving."""
+        """Start the first complete launch clause while the user is still speaking."""
         if self.speech_ended or self.voice_committed or self.reviewing:
             return
-        request = re.match(r"^(.{1,100}?)\s*,?\s+(?:and then|then)\b",self.spoken,re.I)
-        folder = FOLDER_REQUEST.fullmatch(request[1]) if request else None
-        app = (re.fullmatch(r"(?:please\s+)?(?:open|launch)\s+(?:google\s+)?(chrome|file explorer|notepad)",request[1],re.I)
-               if request else None)
-        if (folder or app) and self.policy.modes["windows"]=="allow":
-            try:
-                if folder:
-                    await self.launch("open_folder",folder[1].lower())
-                elif app[1].casefold()=="file explorer":
+        speech = self.spoken.strip()
+        if not speech:
+            return
+        # Use only the first clause so a correction later in the sentence can
+        # still change the rest of the request.
+        clause = re.split(r"\s*,?\s+(?:and then|then|and)\s+", speech, maxsplit=1)[0]
+        clause = clause[0].upper() + clause[1:] if clause else clause
+        folder = FOLDER_REQUEST.fullmatch(clause)
+        app = re.fullmatch(r"(?:please\s+)?(?:open|launch)\s+(?:google\s+)?(chrome|file explorer|notepad)",clause,re.I)
+        site = re.fullmatch(
+            r"(?:please\s+)?(?:open|go to|visit|take me to)\s+"
+            r"(reddit|youtube|gmail|google|kaggle|github|twitter|x|instagram|facebook|"
+            r"spotify|netflix|whatsapp|chatgpt|gemini|maps|amazon|linkedin|wikipedia|"
+            r"[a-z0-9-]+\.(?:com|org|net|io|in|co|dev))[.! ]*", clause, re.I)
+        if not (folder or app or (site and self.policy.modes["windows"]=="allow")):
+            return
+        if self.policy.modes["windows"]!="allow":
+            return
+        try:
+            if folder:
+                key = ("open_folder",folder[1].lower())
+                if key in self.early_launched:
+                    return
+                await self.launch("open_folder",folder[1].lower())
+                self.voice_committed = True
+            elif app:
+                value = {"chrome":"google chrome","notepad":"notepad","file explorer":"explorer"}[app[1].casefold()]
+                key = ("open_app",value)
+                if key in self.early_launched:
+                    return
+                if value=="explorer":
                     await self.launch("open_folder","explorer")
                 else:
-                    await self.launch("open_app",{"chrome":"Google Chrome","notepad":"Notepad"}[app[1].casefold()])
-            except Refused:
-                return
-            self.voice_committed = True
-            self.last_action = self.sequence
+                    await self.launch("open_app",{"google chrome":"Google Chrome","notepad":"Notepad"}[value])
+                self.voice_committed = True
+            else:
+                # Opening Chrome early saves the first round trip. The model
+                # still owns the address and the remaining steps.
+                key = ("chrome","early")
+                if key in self.early_launched:
+                    return
+                if controls.is_chrome(controls.foreground()):
+                    self.early_launched.add(key)
+                    return
+                await self.authorize(self.policy.rule("windows"),
+                                     dict(title="Open Chrome",handle=0,detail="Open a regular blank tab"))
+                self.early_launched.add(key)
+                await windows_call(self.launch_chrome)
+        except Refused:
+            return
+        self.early_launched.add(key)
+        self.last_action = self.sequence
+
+    @staticmethod
+    def launch_chrome():
+        import subprocess
+        subprocess.Popen([controls.chrome_path(), "about:blank"])
 
     async def observe(self):
         async with self.capture_lock:
@@ -746,6 +851,13 @@ class Task:
             view = await asyncio.to_thread(controls.capture,number,self.session.ui_pid)
         else:
             view = await asyncio.to_thread(controls.capture,number,self.session.ui_pid,no_target=True)
+        if not view.window and controls.panel_active(self.session.ui_pid):
+            # The floating bar briefly held focus. Give it one quiet retry so a
+            # live click is not rejected as a missing target window.
+            await asyncio.sleep(.12)
+            self.check()
+            if await self.restore_target():
+                view = await asyncio.to_thread(controls.capture,number,self.session.ui_pid)
         if not view.window and (not self.frames or self.frames[-1].window):
             emit("timing",text="No active window · app launch available")
         self.check()
@@ -768,6 +880,25 @@ class Task:
                     emit("refocus")
             return False
         return not self.reviewing
+
+    async def undo_last(self):
+        """Gracefully reverse one recent browser step after 'leave it' or 'forget it'."""
+        self.check()
+        item = self.undo
+        if not item:
+            return False
+        kind, _window = item
+        try:
+            if kind == "back":
+                message = await windows_call(controls.undo_browser_back)
+            else:
+                message = await windows_call(controls.undo_close_tab)
+        except Refused as error:
+            self.finish("Stopped. " + str(error), "interrupted")
+            return True
+        self.undo = None
+        self.finish(message + " Stopped as requested.", "interrupted")
+        return True
 
     def finish(self, report, outcome="completed"):
         self.check()
@@ -838,10 +969,10 @@ class Task:
             value = (self.click_gesture(action),action.get("x2"),action.get("y2"))
         epoch = self.input_epoch if kind in ("enter","click","drag") else None
         if kind=="shortcut":
-            # Keyboard navigation routinely revisits the same key on successive views.
-            # Do not replay a paste, close or submit against an unchanged target.
-            sensitive = controls.repeat_sensitive(value)
-            epoch = (self.input_epoch,view.title) if sensitive else view.number
+            # Keyboard input is debounced to one press per observed view. A newer
+            # view after a real screen change may need the same key again, so a
+            # repeated Enter or arrow press is never locked for the whole task.
+            epoch = view.number
         identity = (view.window,kind,value,epoch)
         for prior, location in self.reviewed:
             if prior != identity:
@@ -850,13 +981,14 @@ class Task:
                 raise controls.Repeated("That input was already issued. Check its effect or use a different control.")
         self.reviewed.append((identity, point))
 
-    def skipped(self, name, error, reviewed=False, retry=True):
+    def skipped(self, name, error, reviewed=False, retry=True, budget=True):
         # Only called for pre-input changes. An issued click never loses its guard.
         if reviewed:
             self.reviewed.pop()
-        self.replans += 1
-        if self.replans > 8:
-            raise Refused(f"Could not safely complete {name} after eight fresh views. {error}")
+        if budget:
+            self.replans += 1
+            if self.replans > 10:
+                raise Refused(f"Could not safely complete {name} after ten fresh views. {error}")
         self.inventory = None
         self.last_action = self.sequence
         instruction = " Locate the target again on a fresh view." if retry else ""
@@ -1001,6 +1133,7 @@ class Task:
                         source_tab = self.source_tab()
                         result = await windows_call(browser.follow, inventory, link, self.check)
                         self.note_candidate(view,link.title,exploring,source_tab)
+                        self.undo = ("back", handle)
                         self.check_navigation = True
                         self.navigation_title = (handle,getattr(view,"title",""))
                         result += (" Link clicked once. Check the destination now. Choose done if that "
@@ -1110,11 +1243,37 @@ class Task:
         if kind in ("click","search","fill") and action.get("target_id"):
             ref = action["target_id"]
             row = self.targets.get(ref) if isinstance(ref,str) else None
-            if not row or ref.split(".")[0]!=str(action.get("frame")):
-                return self.skipped(kind,"Expired control ID. Choose a visible ID from the newest frame.")
-            if "x" in action and "y" in action and (action["x"],action["y"])!=(row["x"],row["y"]):
-                emit("timing",text=f"Model point ({action['x']}, {action['y']}) overridden by ID {ref}")
-            action = dict(action,x=row["x"],y=row["y"],relative=False)
+            frame = str(action.get("frame"))
+            new_ref = ref if row and ref.split(".")[0]==frame else None
+            if not new_ref and isinstance(ref,str):
+                old = row
+                candidates = [(k,r) for k,r in self.targets.items() if k.split(".")[0]==frame]
+                if old:
+                    # The control moved to a newer frame. Relocate it by role and
+                    # label, never by its old numeric position alone.
+                    same = [(k,r) for k,r in candidates
+                            if r.get("role")==old.get("role") and r.get("label")==old.get("label")]
+                    if same:
+                        new_ref, row = min(same, key=lambda kr: abs(kr[1]["x"]-old["x"])+abs(kr[1]["y"]-old["y"]))
+                else:
+                    suffix = ref.split(".")[-1]
+                    guess = f"{frame}.{suffix}"
+                    if guess in self.targets:
+                        new_ref, row = guess, self.targets[guess]
+            if not new_ref or not row:
+                # A stale ID with usable coordinates is not a dead end.
+                if type(action.get("x")) is int and type(action.get("y")) is int:
+                    emit("timing", text=f"Stale control ID {ref} dropped · using ({action['x']}, {action['y']})")
+                    action = {k:v for k,v in action.items() if k!="target_id"}
+                else:
+                    return self.skipped(kind,"Expired control ID. Use a visible ID from the newest frame "
+                                        "or give x,y coordinates for the visible control.")
+            else:
+                if new_ref != ref:
+                    emit("timing", text=f"Relocated control {ref} to {new_ref}")
+                if "x" in action and "y" in action and (action["x"],action["y"])!=(row["x"],row["y"]):
+                    emit("timing",text=f"Model point ({action['x']}, {action['y']}) overridden by ID {new_ref}")
+                action = dict(action,target_id=new_ref,x=row["x"],y=row["y"],relative=False)
         if isinstance(kind,str) and kind in self.progress.unavailable:
             result = self.skipped(kind,"Helper exhausted. Continue through visible controls or another route.")
         else:
@@ -1168,9 +1327,13 @@ class Task:
                 self.repeat_count += 1
                 self.needs_survey = self.repeat_count >= 2
                 self.last_action = self.sequence
-                detail = f"Already clicked near {self.retry_click}. Do not retry this option. Find a separate action or scroll."
-                return self.skipped("click", detail, retry=False)
-            return self.skipped(action["action"], error)
+                detail = (f"That control at {self.retry_click} was already clicked once. Do not click it again "
+                          "or the opposite control. Verify the result; use done if the goal is complete, "
+                          "otherwise choose a clearly different control.")
+                return self.skipped("click", detail, retry=False, budget=False)
+            detail = (f"That {action['action']} was already issued on this view. Check its effect on the "
+                      "new view before repeating it.")
+            return self.skipped(action["action"], detail, retry=False, budget=False)
         if kind=="scroll" and result["status"] in ("attempted","observed") and self.before:
             view = self.before
             self.scan = {"page":(view.window,view.title),"direction":action.get("value"),
@@ -1188,8 +1351,11 @@ class Task:
             if kind != "click":
                 self.last_click = None
                 self.last_control = None
-        if result["status"] in ("verified", "observed", "attempted") and action["action"] != "inspect":
-            self.replans = 0
+        if result["status"] in ("verified", "observed", "attempted"):
+            self.rejected_point = None
+            self.rejected_count = 0
+            if action["action"] != "inspect":
+                self.replans = 0
         if result["status"] == "skipped" and self.hover:
             await asyncio.sleep(.08)
         return result
@@ -1205,8 +1371,11 @@ class Task:
         except controls.Changed as error:
             return self.skipped(plan["action"],error)
         if (not target or target.role not in ("Edit","ComboBox") or not target.rid
-                or not permissions.origin(target.page) or controls.root_at(point)!=handle):
-            return self.skipped(plan["action"],"Choose an editable field or use a single visual click.")
+                or controls.root_at(point)!=handle):
+            # Some pages and new-tab search boxes do not expose a verified HTTPS
+            # page to UIA. The per-step policy still decides whether typing is
+            # allowed, so do not reject an editable field only for that reason.
+            return self.skipped(plan["action"],"Choose an editable field, or click it once then type on the new view.")
         query = plan["value"]
         submit = plan["action"]=="search"
         def pause(message):
@@ -1558,7 +1727,11 @@ class Task:
             return {"status":"attempted","instruction":self.steps[-1]}
         if name in ("find_media","play_media"):
             value = action["value"]
-            request = self.command or self.spoken
+            # A follow-up such as "it is on desktop only" keeps the original
+            # title from the active goal so the local search can still run.
+            current = self.command or self.spoken or ""
+            goal = self.goal()
+            request = (goal + " " + current).strip() if goal and goal != current else current
             if self.media_launch_result:
                 return self.skipped(name,"Player already launched. Verify the remaining goal visually.",retry=False)
             if name=="find_media":
@@ -1758,6 +1931,9 @@ class Task:
                 prior = None
                 if controls.is_chrome(view.window):
                     prior = await windows_call(browser.click_target, view.window, view.point(action))
+                    reversal = self.reversal_guard(prior, view, action)
+                    if reversal:
+                        return self.skipped(name, reversal, retry=False)
                     if chosen and not self.same_click_target(view,chosen,prior):
                         if chosen["role"]=="Hyperlink":
                             self.missed_links.append((view.window,view.title,chosen["label"]))
@@ -1786,7 +1962,7 @@ class Task:
                     if (prior and self.last_click and view.window==self.last_click["window"]
                             and self.last_control == prior and prior.rid and prior.label
                             and self.last_click.get("gesture")==self.click_gesture(action)):
-                        raise controls.Repeated("The same control was already clicked.")
+                        raise controls.Repeated("The same control was already clicked once.")
                 native = not expected_target and await asyncio.wait_for(windows_call(
                     controls.native_click, view, action, self.check, probe), timeout=5)
                 if native and probe:
@@ -1810,6 +1986,11 @@ class Task:
                     same_tile = bool(target and prior and target.picker and prior.picker==target.picker and
                                      target.label and target.label==prior.label and target.page==prior.page and
                                      permissions.origin(target.page) and target.role=="Button" and prior.role in ("Image","Text"))
+                    same_control = bool(target and prior and target != prior
+                                        and target.rid and target.rid == prior.rid
+                                        and target.role == prior.role and target.page == prior.page)
+                    if same_control:
+                        target, prior = prior, prior
                     if target and prior and target != prior and not same_tile:
                         menu = self.expanded_menu(prior,target,view,action)
                         if menu:
@@ -1825,10 +2006,18 @@ class Task:
             except controls.Changed as error:
                 point = (view.window,view.title,action["x"],action["y"])
                 if point==self.rejected_point:
+                    self.rejected_count += 1
                     self.retry_click = point[-2:]
-                    self.needs_survey = True
-                    return self.skipped(name,"Same unavailable point. For Pause, Play, Mute or Unmute use player_button. "
-                                        "For a time use seek. Otherwise move to reveal the controls or ask.")
+                    if self.rejected_count >= 2:
+                        self.needs_survey = True
+                        if controls.is_chrome(view.window):
+                            return self.skipped(name,"Same point was rejected twice. For Pause, Play, Mute or "
+                                            "Unmute use player_button. For a time use seek. Otherwise move to "
+                                            "reveal the controls or ask.")
+                        return self.skipped(name,"Same point was rejected twice. Click a clearly different "
+                                            "visible control or use a keyboard shortcut.")
+                else:
+                    self.rejected_count = 0
                 self.rejected_point = point
                 if (not native and controls.is_chrome(view.window)
                         and tuple(controls.pyautogui.position()) == view.point(action)):
@@ -2074,6 +2263,10 @@ class Task:
         if browser_action:
             self.steps[-1] += " " + await self.browser_feedback()
         self.last_action = self.sequence
+        if name=="navigate" or (name=="click" and target and target.role=="Hyperlink"):
+            self.undo = ("back", view.window)
+        elif name=="chrome":
+            self.undo = ("close_tab", None)
         return {"status": "attempted", "instruction": self.steps[-1]}
 
     async def decide(self, model, observation, view):
@@ -2118,6 +2311,21 @@ class Task:
         while self.running:
             began = time.monotonic()
             view,hints = await self.observe_with_hints()
+            # Skip ads and popup dismissals locally without spending a model call.
+            if self.dismiss_candidates and not self.reviewing and self.dismiss_count < 8:
+                key, row = self.dismiss_candidates[0]
+                self.dismiss_tried.add(key)
+                self.dismiss_count += 1
+                emit("timing", text=f"Auto-skip · {row.get('label','')[:50]}")
+                status(f"Dismissing {row.get('label','ad')}…")
+                action = dict(action="click", x=row["x"], y=row["y"], target_id=row["id"],
+                              frame=view.number, value="",
+                              reason="Dismiss the visible advertisement or popup automatically.")
+                result = await self.step(action)
+                if result.get("status") == "ended" or not self.running:
+                    break
+                if result.get("status") in ("attempted", "observed", "verified"):
+                    continue
             observation = {"frame": view.number, "foreground": view.title}
             if self.before:
                 if self.retry_click and not self.reading and not self.inventory and self.before.number!=view.number:
@@ -2259,6 +2467,7 @@ class Session:
         completed = task.outcome=="completed"
         self.memory.append({"request":request[:1800],"goal":goal[:1800],
                             "status":task.outcome,"completed":completed,
+                            "undo":getattr(task,"undo",None),
                             "expires":time.monotonic()+(60 if completed else 240),
                             "recent_steps":[] if completed else [s[:240] for s in task.steps
                                 if not s.startswith("Found requested media IDs.")][-3:],
@@ -2315,6 +2524,21 @@ class Session:
         task = self.current
         return bool(not task or not task.voice or task.speech_ended)
 
+    async def perform_undo(self, undo):
+        kind, _window = undo
+        try:
+            if kind == "back":
+                message = await windows_call(controls.undo_browser_back)
+            else:
+                message = await windows_call(controls.undo_close_tab)
+            emit("result", text=message)
+        except (Refused, OSError) as error:
+            emit("result", text="Stopped. " + str(error))
+        finally:
+            if self.memory and self.memory[-1].get("undo") == undo:
+                self.memory.pop()
+            emit("idle")
+
     def disable_voice(self, notify=True):
         self.live.clear()
         if self.mic:
@@ -2337,7 +2561,19 @@ class Session:
             raise Refused("Configure your API key first.")
         elif op == "text":
             text = data["text"].strip()
-            if STOP.fullmatch(text):
+            if UNDO.fullmatch(text):
+                current = self.current
+                undo = (getattr(current,"undo",None) if current else None)
+                if not undo and self.memory:
+                    undo = self.memory[-1].get("undo")
+                self.cancel(keep=True)
+                if undo:
+                    emit("busy", voice=False)
+                    self.job = asyncio.create_task(self.perform_undo(undo))
+                else:
+                    status("Nothing to undo.")
+                    emit("idle")
+            elif STOP.fullmatch(text):
                 self.handle({"op": "stop"})
             elif 1 <= len(text) <= 3000:
                 self.begin(text)
