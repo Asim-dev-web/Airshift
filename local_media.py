@@ -12,14 +12,50 @@ QUERY_FILLER = {"video","videos","file","downloads","folder","episode","play","o
                 "in","the","a","of","my","to","find","watch","and","from","for","vlc"}
 
 
+FOLDERS = {
+    "downloads": "{374DE290-123F-4565-9164-39C4925E467B}",
+    "desktop": "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",
+    "videos": "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}",
+    "documents": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+    "pictures": "{33E28130-4E1E-4676-835A-98395C3BC3BB}",
+    "music": "{4BD8D571-6D19-48D3-BE97-422220080E43}",
+}
+
+
+def shell_folder(name):
+    """Resolve known Windows folders, including OneDrive-redirected Desktop."""
+    guid = FOLDERS.get(name)
+    if guid:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
+                value = winreg.QueryValueEx(key, guid)[0]
+                path = Path(os.path.expandvars(value))
+                if path.is_dir():
+                    return path
+        except OSError:
+            pass
+    fallback = Path.home() / name.capitalize()
+    if fallback.is_dir():
+        return fallback
+    # OneDrive commonly redirects Desktop and Documents without the registry value.
+    for base in (Path.home() / "OneDrive", Path.home()):
+        candidate = base / name.capitalize()
+        if candidate.is_dir():
+            return candidate
+    return Path.home() / "Downloads" if name == "downloads" else fallback
+
+
 def downloads():
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
-            value = winreg.QueryValueEx(key,"{374DE290-123F-4565-9164-39C4925E467B}")[0]
-            return Path(os.path.expandvars(value))
-    except OSError:
-        return Path.home() / "Downloads"
+    return shell_folder("downloads")
+
+
+def desktop():
+    return shell_folder("desktop")
+
+
+def videos():
+    return shell_folder("videos")
 
 
 def safe(path):
@@ -27,13 +63,37 @@ def safe(path):
     return not (path.stat(follow_symlinks=False).st_file_attributes & 0x400)
 
 
+def vlc_path():
+    candidates = []
+    for base in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        if os.getenv(base):
+            root = Path(os.environ[base])
+            candidates += [root / "VideoLAN/VLC/vlc.exe", root / "Programs/VideoLAN/VLC/vlc.exe"]
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\vlc.exe") as key:
+            candidates.append(Path(winreg.QueryValueEx(key, "")[0].strip('"')))
+    except OSError:
+        pass
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and safe(candidate):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def tokens(text):
     return set(re.findall(r"[^\W_]+",text.casefold()))
 
 
 def episode_number(request):
-    match = re.search(r"\bepisode\s+(\d{1,3})\b",request,re.I)
-    return int(match[1]) if match else None
+    match = re.search(r"\b(?:episode|ep)\s*(\d{1,3})\b",request,re.I)
+    if match:
+        return int(match[1])
+    match = re.search(r"(?<![a-z0-9])s(\d{1,3})[ ._-]*e(\d{1,3})(?!\d)",request,re.I)
+    return int(match[2]) if match else None
 
 
 def episode_matches(path, episode, season=None):
@@ -64,34 +124,46 @@ class Library:
         if len(paths)>1:
             raise Refused("Specify one local folder for the video search.")
         words = tokens(re.sub(r"\b(?:episode|season)\s+\d+\b|\bin\s+vlc\b"," ",query,flags=re.I)) - QUERY_FILLER
-        if (not (paths or request_words & {"downloads","videos","vlc","local","folder","file"})
+        if (not (paths or request_words & {"downloads","videos","vlc","local","folder","file",
+                                            "desktop","pc","computer"})
                 or not words or not words <= request_words
                 or len(query)>95 or not re.fullmatch(r"[\w .’'-]+",query)):
             raise Refused("Search with the video or series title from the request.")
-        key = frozenset(words)
-        if key in self.searched:
-            raise Refused("This title has already been checked. Use a matching result or ask for the folder or filename.")
-        if len(self.searched)>=2:
-            raise Refused("Local search limit reached. Use a matching result or ask for the folder or filename.")
-        self.searched.add(key)
         if paths:
             root = Path(next(iter(paths)))
             if not root.is_dir() or not safe(root) or root.resolve()!=root.absolute():
                 raise Refused("The specified local folder is unavailable or redirects elsewhere.")
             roots = (root,)
-        elif "videos" in request_words and "downloads" not in request_words:
-            roots = (Path.home()/"Videos",)
         else:
-            roots = (downloads(),) if "downloads" in request_words else (downloads(),Path.home()/"Videos")
+            chosen = []
+            if "videos" in request_words and "downloads" not in request_words and "desktop" not in request_words:
+                chosen.append(videos())
+            if "downloads" in request_words:
+                chosen.append(downloads())
+            if "desktop" in request_words:
+                chosen.append(desktop())
+            roots = tuple(dict.fromkeys(chosen)) if chosen else tuple(
+                dict.fromkeys((desktop(), downloads(), videos())))
+        key = (frozenset(words), tuple(str(r).casefold() for r in roots))
+        if key in self.searched:
+            raise Refused("This title has already been checked in that folder. Use a matching result, "
+                          "check another folder such as desktop or ask for the filename.")
+        if len(self.searched)>=3:
+            raise Refused("Local search limit reached. Use a matching result or ask for the folder or filename.")
+        self.searched.add(key)
         season = re.search(r"\bseason\s+(\d{1,3})\b",request,re.I)
         episode = episode_number(request)
         selected_season = int(season[1]) if season else None
         names = {}
+        searched = []
         for root in dict.fromkeys(roots):
             if len(self.results)>=100:
                 break
-            if not root.drive.startswith("\\") and root.is_dir() and safe(root):
-                names.update(self.find_in(root,words,check,episode,selected_season))
+            if not str(root.drive).startswith("\\") and root.is_dir() and safe(root):
+                searched.append(root.name)
+                for ref, name in self.find_in(root,words,check,episode,selected_season).items():
+                    names[ref] = f"{root.name} · {name}"
+        self.last_folders = searched
         return names
 
     def find_in(self, root, words, check, episode=None, season=None):
@@ -147,9 +219,9 @@ class Library:
         stat = file.stat()
         if (stat.st_ino,stat.st_mtime_ns,stat.st_size)!=(inode,stamp,size):
             raise Refused("Video changed. Search again.")
-        player = Path(os.environ["ProgramFiles"]) / "VideoLAN/VLC/vlc.exe"
-        if not player.is_file():
-            raise Refused("VLC is required to open local videos.")
+        player = vlc_path()
+        if not player:
+            raise Refused("VLC is required to open local videos. Install VLC or open the file in Explorer.")
         args = [str(player),"--no-one-instance"]
         if match[2]:
             args.append("--audio-language="+match[2])

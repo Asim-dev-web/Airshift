@@ -61,7 +61,9 @@ BROWSE = re.compile(
     r"table of contents|categories|more options)|show (?:more|less)|load more|"
     r"(?:next|previous) (?:page|slide|image)|expand|collapse|home|explore|browse|"
     r"play|pause|resume playback|mute|unmute|(?:enter |exit )?full ?screen|"
-    r"play (?:video|trailer)|skip intro|next episode|episodes|season [0-9]+", re.I)
+    r"play (?:video|trailer)|skip intro|next episode|episodes|season [0-9]+|"
+    r"skip(?:\s+(?:ad|ads|advertisement|video ad|this ad))?(?:\s+in\s+\d+)?|"
+    r"close\s+(?:ad|advertisement)|not now|maybe later|no thanks|dismiss", re.I)
 
 
 def public_name(host):

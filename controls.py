@@ -43,7 +43,7 @@ ACTIONS = {
     "navigate": "Load one full HTTPS URL from value in the active Chrome tab.",
     "open_editor": "Launch a blank editor. Set editor to vscode or notepad.",
     "write_note": "Open a new unsaved Notepad tab. Empty value leaves it blank. Otherwise write literal text. No filename.",
-    "find_media": "Search Downloads or Videos for a requested local video. Put only the series or title in value.",
+    "find_media": "Search Desktop, Downloads and Videos for a requested local video. Put only the series or title in value. Include desktop in the request to search the desktop again.",
     "play_media": "Open one matching video in VLC. value is a returned ID and optional ISO audio preference, e.g. M3 eng.",
     "create_file": "Save a new text or source file in Documents/Airshift Drafts. Set filename and full contents in value. Optional editor: vscode or notepad.",
     "move": "Move pointer to normalized x,y in the visible primary screen.",
@@ -196,8 +196,11 @@ def checked(action):
     if not draft and action.get("filename"):
         raise Refused("Unexpected filename.")
     action = gesture_options(action)
-    if name == "scroll" and "x" not in action and "y" not in action:
-        action = dict(action, x=630, y=620)
+    if name == "scroll":
+        # Models often send null coordinates for a wheel action. Treat them as omitted.
+        action = {k:v for k,v in action.items() if not (k in ("x","y") and v is None)}
+        if "x" not in action and "y" not in action:
+            action = dict(action, x=630, y=620)
     if name in POINT or name in ("seek","taskbar_click","search","fill"):
         for axis in (("x","y","x2","y2") if name=="drag" else ("x","y")):
             low = -1000 if action.get("relative") else 0
@@ -387,6 +390,35 @@ def taskbar_handle(point):
     return None
 
 
+def activate_window(handle):
+    """Bring a visible window forward, including when Windows blocks SetForegroundWindow."""
+    try:
+        win32gui.ShowWindow(handle, win32con.SW_RESTORE)
+    except win32gui.error:
+        pass
+    try:
+        win32gui.SetForegroundWindow(handle)
+    except (win32gui.error,OSError):
+        pass
+    if foreground()==handle:
+        return True
+    # Windows only allows a foreground change from the current input owner.
+    # A short Alt tap releases that lock without sending text to any field.
+    try:
+        win32api.keybd_event(win32con.VK_MENU,0,0,0)
+        win32api.keybd_event(win32con.VK_MENU,0,win32con.KEYEVENTF_KEYUP,0)
+        win32gui.SetForegroundWindow(handle)
+    except (win32gui.error,OSError,win32api.error):
+        pass
+    if foreground()==handle:
+        return True
+    try:
+        USER.SwitchToThisWindow(handle, True)
+    except Exception:
+        pass
+    return foreground()==handle
+
+
 def focus_visible_window(view,point,handle,ui_pid,check):
     """Bring the observed window forward and leave the click for the next view."""
     check()
@@ -395,16 +427,15 @@ def focus_visible_window(view,point,handle,ui_pid,check):
             or root_at(point)!=handle or input_held()):
         raise Changed("The visible window changed or cannot be activated.")
     current = capture(0,ui_pid)
+    # Hover highlights, tooltips and animations change a few pixels under the
+    # pointer. Only a real window change prevents activation; the next view is
+    # re-read anyway before any click is sent.
     if (current.size!=view.size or root_at(point)!=handle or difference(
             visible_area(view.image,view.location(point)),
-            visible_area(current.image,current.location(point)))>4):
+            visible_area(current.image,current.location(point)))>18):
         raise Changed("The area changed before switching windows.")
     check()
-    try:
-        win32gui.SetForegroundWindow(handle)
-    except (win32gui.error,OSError):
-        pass
-    return foreground()==handle
+    return activate_window(handle)
 
 
 def focused_button_label(handle):
@@ -446,8 +477,8 @@ def visible_app_controls(handle,check,deadline=None):
     queue = deque([Desktop(backend="uia").window(handle=handle).wrapper_object()])
     width,height = pyautogui.size()
     rows = []
-    for _ in range(160):
-        if not queue or len(rows)>=24 or (deadline and time.monotonic() >= deadline):
+    for _ in range(220):
+        if not queue or len(rows)>=40 or (deadline and time.monotonic() >= deadline):
             break
         check()
         node = queue.popleft()
@@ -806,9 +837,9 @@ def verify_target(before, after, action, ui_pid, focus, stable_field=False, live
         point = before.location(before.point(action))
         if action["action"]=="drag":
             end = before.location(before.end_point(action))
-            if difference(visible_area(before.image,end),visible_area(after.image,end))>2:
+            if difference(visible_area(before.image,end),visible_area(after.image,end))>12:
                 raise Changed("The drop destination changed.")
-        if not live_control and difference(visible_area(before.image, point), visible_area(after.image, point)) > 2:
+        if not live_control and difference(visible_area(before.image, point), visible_area(after.image, point)) > 12:
             raise Changed("The area under the pointer changed.")
     elif not stable_field and action["action"] not in ("navigate", "shortcut") and difference(before.image, after.image) > 1.2:
         raise Changed("The screen changed before input.")
@@ -844,6 +875,24 @@ def wheel(down, detents=3):
 
 def input_held():
     return any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (1, 2, 4, 16, 17, 18, 91, 92))
+
+
+def undo_browser_back():
+    """One guarded Back step for a user's 'leave it' or 'forget it' correction."""
+    handle = foreground()
+    if not is_chrome(handle) or input_held():
+        raise Refused("No active Chrome page to return from.")
+    pyautogui.hotkey("alt", "left")
+    return "Went back to the previous page."
+
+
+def undo_close_tab():
+    """Close only a Chrome tab that this task opened and the user asked to drop."""
+    handle = foreground()
+    if not is_chrome(handle) or input_held():
+        raise Refused("No active Chrome tab to close.")
+    pyautogui.hotkey("ctrl", "w")
+    return "Closed the tab opened for the cancelled request."
 
 
 def keep_hover(handle, point):
@@ -1079,7 +1128,7 @@ def dispatch(action, screen, approved, check, confirm_live=None):
             after = pyautogui.screenshot().convert("RGB")
             after.thumbnail(SCREEN_LIMIT)
             after = after.crop((*screen.location(region[:2]), *screen.location(region[2:])))
-            if difference(before, after) > 10 or tuple(pyautogui.position()) != point:
+            if difference(before, after) > 24 or tuple(pyautogui.position()) != point:
                 raise Changed("Hover changed the target before the click.")
             guard()
         if name=="click":

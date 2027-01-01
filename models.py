@@ -109,6 +109,19 @@ write_note. Once a blank tab is verified, finish if that was the whole goal. Nev
 For a new saved draft use create_file with all contents, filename
 and optional editor in one action. Check verified_files first. Never recreate or execute code.
 Use rename_variable for an explicit rename in last_python_draft. Never type multiline code.
+For local videos, use find_media with the title first: it searches Desktop, Downloads and Videos
+and returns temporary IDs. Then use play_media with the chosen ID so VLC opens it. If a user
+says the file is on the desktop, search again with desktop in the request instead of giving up.
+Prefer play_media over double-clicking a file that would open the default player.
+Skip ad and popup controls are dismissed locally when recognized. If an ad still shows its Skip
+control, click that control once and then verify. Never retry a control that was already clicked
+and applied. In particular never click Upvote after a Downvote, or the opposite of any action that
+already succeeded; verify the result and finish instead. When a control ID is old, prefer the
+newest visible_controls id or x,y coordinates of the control you can see.
+If a search action is rejected because the field is a ComboBox or not verified, click the visible
+field once and type on the next view. Use the whole screenshot and the visible_controls list to
+find website options such as menu items, sort choices and filters. Do not stop after one empty
+search; check other visible panels, menus or folders before reporting absence.
 """
 
 
@@ -390,6 +403,12 @@ async def live_turn(socket, task):
             if early_launch and not task.speech_ended:
                 await early_launch()
         if task.speech_ended and task.stop_requested():
+            if re.fullmatch(r"(?:please\s+)?(?:leave it|leave that|forget it|forget that|"
+                            r"forget about it|never mind|nevermind|undo that|put it back|"
+                            r"go back|take it back)[.! ]*", task.spoken.strip(), re.I):
+                undone = await task.undo_last()
+                if undone:
+                    return
             task.session.disable_voice()
             task.finish("Stopped. Microphone off.")
             return
@@ -620,8 +639,8 @@ async def voice_session(task, key, model):
 
 class Voice:
     """Mono PCM at 16 kHz. Gate starts locally, stream only a single utterance."""
-    END_SILENCE = 46
-    LONG_COMMAND_SILENCE = 65
+    END_SILENCE = 38
+    LONG_COMMAND_SILENCE = 55
     MAX_FRAMES = 2250
 
     def __init__(self, loop, callback, warn):
