@@ -1,8 +1,13 @@
 """Create reviewed UTF-8 files, never overwrite, evaluate, or run their contents."""
 import os
+import ast
+import io
+import keyword
 from pathlib import Path
 import re
 import subprocess
+import tempfile
+import tokenize
 import time
 import controls
 
@@ -11,6 +16,59 @@ from controls import Refused
 FOLDER = Path.home() / "Documents" / "Airshift Drafts"
 EDITORS = {"vscode": "Visual Studio Code", "notepad": "Notepad"}
 FORMATS = frozenset("txt md py js ts json css html c cpp java go rs csv".split())
+RENAME = re.compile(r"(?:please\s+)?(?:change|rename)\s+(?:the\s+)?variable\s+\x60?([a-z_]\w*)\x60?"
+                    r"\s+to\s+\x60?([a-z_]\w*)\x60?[.! ]*",re.I)
+
+
+def rename_python(draft, old, new, check):
+    filename, original = draft
+    if old==new or not old.isidentifier() or not new.isidentifier() or keyword.iskeyword(new):
+        raise Refused("Choose a different valid Python variable name.")
+    file = destination(filename)
+    if file.suffix.lower()!=".py" or file.is_symlink() or file.resolve()!=file.absolute():
+        raise Refused("This edit needs a Python draft created by Airshift.")
+    raw = original.encode("utf-8")
+    if file.read_bytes()!=raw:
+        raise Refused("The saved draft changed since Airshift wrote it. I left it unchanged.")
+    tree = ast.parse(original)
+    source = original.splitlines(keepends=True)
+    offsets = [0]
+    for line in source:
+        offsets.append(offsets[-1]+len(line))
+    tokens = tuple(tokenize.generate_tokens(io.StringIO(original).readline))
+    if any(t.type==tokenize.NAME and t.string==new for t in tokens):
+        raise Refused(f"{new} is already used in the draft. Pick a name that won't collide.")
+    positions = {(n.lineno,n.col_offset) for n in ast.walk(tree) if isinstance(n,ast.Name) and n.id==old}
+    matching = [t for t in tokens if t.type==tokenize.NAME and t.string==old]
+    if not positions or any((t.start[0],len(source[t.start[0]-1][:t.start[1]].encode("utf-8"))) not in positions
+                            for t in matching) or len(matching)!=len(positions):
+        raise Refused("The name could not be safely renamed with a variable-only edit.")
+    # Multiple functions or nested scopes can each declare a different variable of this name.
+    scopes = [n for n in ast.walk(tree) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef,
+                ast.Lambda,ast.ListComp,ast.SetComp,ast.DictComp,ast.GeneratorExp))
+              and any(isinstance(x,ast.Name) and x.id==old for x in ast.walk(n))]
+    scoped = set(ast.walk(scopes[0])) if scopes else None
+    if len(scopes)>1 or (scoped is not None and any(isinstance(n,ast.Name) and n.id==old
+                                                  and n not in scoped for n in ast.walk(tree))):
+        raise Refused("That name appears in several Python scopes. Specify which function to edit.")
+    updated = original
+    for t in reversed(matching):
+        line,start = t.start
+        offset = offsets[line-1]+start
+        updated = updated[:offset]+new+updated[offset+len(old):]
+    ast.parse(updated)
+    descriptor, temporary = tempfile.mkstemp(dir=file.parent,suffix=".tmp")
+    try:
+        with os.fdopen(descriptor,"wb") as stream:
+            stream.write(updated.encode("utf-8"))
+        check()
+        if file.is_symlink() or file.read_bytes()!=raw:
+            raise Refused("The draft changed during the edit. I left it unchanged.")
+        os.replace(temporary,file)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return updated,len(matching)
 
 
 def is_notepad(handle):
@@ -61,7 +119,8 @@ def note(value, check, stop, opened=None):
                 pass
         time.sleep(.1)
     else:
-        raise Refused("Could not verify a blank Notepad editor. No text was entered.")
+        raise controls.Changed("Notepad launch was requested but no blank tab was verified. "
+                               "No text was entered. Inspect the current screen before another action.")
     if value:
         check()
         pad.check()
@@ -139,7 +198,7 @@ def execute(action, approved, check):
         check()
         args = [str(executable)]
         if action["editor"] == "vscode":
-            args.append("--new-window")
+            args.append("--reuse-window" if path else "--new-window")
         if path:
             args.append(str(path))
         try:

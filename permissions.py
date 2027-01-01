@@ -155,6 +155,23 @@ class Policy:
             mode = self.modes["other"]
         return Rule(key, mode, detail, eligible)
 
+    def gesture(self, action, *, labels="", explorer=False):
+        """Apply dashboard blocks first, then check for a potential deletion."""
+        keyboard = action["action"]=="shortcut"
+        key = "windows" if keyboard else "clicks"
+        rule = self.rule(key)
+        if rule.mode=="block":
+            return rule
+        keys = set(action.get("value","").split("+")) if keyboard else set()
+        ctrl = bool(keys & {"ctrl","ctrlleft","ctrlright"})
+        if "enter" in keys and self.modes["send"]=="block":
+            return self.rule("send")
+        if (keys & {"delete","backspace"} or (explorer and ctrl and "d" in keys)
+                or DELETION.search(labels+" "+action.get("reason",""))
+                or (not keyboard and "recycle bin" in labels.casefold())):
+            return Rule("other","ask","Possible deletion · "+(action.get("value","") if keyboard else labels[:80]))
+        return rule
+
     def navigation(self, url, label=""):
         host = origin(url)
         if not host:

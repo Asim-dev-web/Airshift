@@ -8,7 +8,7 @@ from collections import Counter
 from itertools import count
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote
 
 from pywinauto import Desktop
 from pywinauto.uia_defines import IUIA, NoPatternInterfaceError
@@ -61,6 +61,47 @@ def control_page(handle, item, *, root=False):
             return url
         return unknown
     return unknown
+
+
+def shareable_link(url):
+    """Exclude credentials, authentication callbacks and signed links from automatic reuse."""
+    if (not isinstance(url,str) or not url.startswith("https://") or len(url)>1400
+            or re.search(r'[\s\\<>"\x00-\x1f\x7f]',url)):
+        return False
+    try:
+        parts = urlsplit(url)
+        if not origin(url) or parts.username is not None or parts.password is not None:
+            return False
+        decoded = unquote(parts.path+"?"+parts.query+"#"+parts.fragment)
+        return not re.search(
+            r"(?i)[\x00-\x1f\x7f]|(?:^|[/?#;&.])(?:access[_-]?token|id[_-]?token|token|auth|"
+            r"authorization|session(?:id)?|password|secret|api[_-]?key|key|code|sig(?:nature)?|"
+            r"x-amz-[^=&#]+|x-goog-signature|oauth2?|reset-password)(?:[=/;&?#]|$)",decoded)
+    except (ValueError,UnicodeError):
+        return False
+
+
+def current_link(view,check):
+    """Read the top-level document, never clipboard text or a pending address-bar edit."""
+    handle = view.window
+    def verify():
+        check()
+        if (not controls.is_chrome(handle) or controls.foreground()!=handle
+                or controls.win32gui.GetWindowText(handle)[:180]!=view.title):
+            raise controls.Changed("The source page changed. Check the current tab before saving its link.")
+    try:
+        verify()
+        page = document(handle,check)
+        url = page.iface_value.CurrentValue
+        if not shareable_link(url):
+            raise controls.Changed("Cannot reuse this address. Look for a public share link on the page.")
+        verified = control_page(handle,page,root=True)
+        verify()
+        if verified!=url or page.iface_value.CurrentValue!=url:
+            raise controls.Changed("The tab and address do not agree. Wait for navigation to finish.")
+        return url
+    except (COMError,NoPatternInterfaceError,AttributeError,TypeError,OSError,controls.win32gui.error):
+        raise controls.Changed("Chrome did not expose a stable page address. Inspect the source tab.") from None
 
 
 def media_label(item, name):
@@ -356,7 +397,7 @@ def setting_group(item, inspect_heading=False):
     return ""
 
 
-def visible_controls(handle, check):
+def visible_controls(handle, check, deadline=None, *, matches=None):
     """Provide screen-relative centers, roles and labels, including icon-only controls."""
     if not controls.is_chrome(handle) or controls.foreground() != handle:
         return []
@@ -365,19 +406,32 @@ def visible_controls(handle, check):
     w, h = controls.pyautogui.size()
     results = []
     headings = []
-    for item in page.descendants()[:500]:
+    nodes = page.descendants()
+    # Portals and onboarding dialogs often mount at the end of a large document.
+    tail = min(80, len(nodes))
+    for item in nodes[-tail:] + nodes[:min(500-tail, len(nodes)-tail)]:
         check()
+        if deadline and time.monotonic() >= deadline:
+            break
         try:
             role = item.element_info.control_type
             if role in ("Text","Header"):
                 label = item.element_info.name.strip()
+                if matches and label and matches(label[:500]) and item.is_visible():
+                    rect = item.rectangle()
+                    left,right = max(0,area.left,rect.left),min(w,area.right,rect.right)
+                    top,bottom = max(0,area.top,rect.top),min(h,area.bottom,rect.bottom)
+                    if bottom>top and right>left:
+                        results.append(dict(role="Text",label=label[:120],topic_match=True,
+                            x=round(500*(left+right)/(w-1)),y=round(500*(top+bottom)/(h-1)),
+                            clipped=rect.bottom>bottom or rect.top<top))
                 if (playback.CAP.fullmatch(label) or re.fullmatch(r"audio(?: language)?",label,re.I)) and item.is_visible():
                     x,y=item.rectangle().mid_point()
                     if area.left<=x<area.right and area.top<=y<area.bottom:
                         headings.append((round(1000*x/(w-1)),round(1000*y/(h-1)),
                                          "captions" if playback.CAP.fullmatch(label) else "audio"))
                 continue
-            if role not in ("Edit", "ComboBox", "Button", "MenuItem", "TabItem", "Hyperlink", "CheckBox", "RadioButton", "Image", "ListItem"):
+            if role not in ("Edit", "ComboBox", "Button", "MenuItem", "TabItem", "Hyperlink", "CheckBox", "RadioButton", "Image", "ListItem", "Group"):
                 continue
             rect = item.rectangle()
             left, right = max(0, area.left, rect.left), min(w, area.right, rect.right)
@@ -385,12 +439,21 @@ def visible_controls(handle, check):
             if right-left < 8 or bottom-top < 8 or not item.is_visible():
                 continue
             x, y = (left+right)//2, (top+bottom)//2
-            label = item.element_info.name.strip()[:85]
+            if role in ("Edit","ComboBox") and item.element_info.element.CurrentIsPassword:
+                continue
+            full_label = item.element_info.name.strip()
+            label = full_label[:85]
+            if role == "Group" and not re.search(r"\b(menu|profile|account|avatar)\b",label,re.I):
+                continue
             if role == "Image" and (rect.width() > 100 or rect.height() > 100):
                 continue
             if not label and role == "Hyperlink":
                 continue
             row = dict(role=role, label=label, x=round(1000*x/(w-1)), y=round(1000*y/(h-1)))
+            if matches and matches(full_label[:500]):
+                row["topic_match"] = True
+            if role=="Hyperlink" and (rect.bottom>bottom or rect.top<top):
+                row["clipped"] = True
             if role in ("Button","MenuItem","TabItem","CheckBox","RadioButton","ListItem"):
                 row.update(selection_state(item, role))
                 option = playback.option_label(label)
@@ -412,13 +475,25 @@ def visible_controls(handle, check):
                         row["empty"] = edit_value(item) == ""
                     except (COMError, NoPatternInterfaceError):
                         pass
+            if role in ("Button","MenuItem","Hyperlink") and re.fullmatch(
+                    r"skip(?: for now| tour| intro| setup)?|not now|maybe later|dismiss",label,re.I):
+                row["dismiss"] = True
             results.append(row)
         except (COMError, NoPatternInterfaceError):
             continue
     guard(handle, check)
     playback.associate_options(results,headings)
-    results.sort(key=lambda r: (not r.get("focused"), not r.get("setting"), r["role"] not in ("Edit", "ComboBox", "MenuItem"),
+    # Prioritize direct evidence before the size cap. Reserve room for the
+    # lower viewport even when toolbar actions fill the first 38 positions.
+    results.sort(key=lambda r: (not r.get("topic_match"), not r.get("dismiss"), not r.get("focused"), not r.get("setting"), r["role"] not in ("Edit", "ComboBox", "MenuItem"),
                                 r["y"], r["x"]))
+    if matches and len(results)>38:
+        lower = sorted((r for r in results if r["role"]=="Hyperlink" and r["y"]>=650),
+                       key=lambda r:-r["y"])[:6]
+        for row in lower:
+            if row not in results[:38]:
+                results.remove(row)
+                results.insert(32,row)
     return results[:38]
 
 
@@ -460,7 +535,7 @@ def document(handle, check):
             if page.element_info.automation_id == "RootWebArea" and page.is_visible():
                 return page
         time.sleep(.15)
-    raise Refused("Chrome has no accessible page yet. Wait for it to load.")
+    raise controls.Changed("Chrome has no accessible page yet. Check the visible screen.")
 
 
 def scroll(page, down, handle, check, point=None, detents=5):
@@ -752,7 +827,7 @@ def locate(inventory, link, check, click=False):
             if not top < point[1] < bottom or not controls.pyautogui.onScreen(*point):
                 raise controls.Changed("The link is still outside the viewport.")
             if controls.root_at(point) != handle:
-                raise Refused("The link is covered.")
+                raise controls.Changed("The link is covered. Inspect the visible controls.")
             if tuple(controls.pyautogui.position()) != point:
                 controls.pyautogui.moveTo(*point, duration=.09, _pause=False)
                 time.sleep(.12)

@@ -31,22 +31,49 @@ def tokens(text):
     return set(re.findall(r"[^\W_]+",text.casefold()))
 
 
+def episode_number(request):
+    match = re.search(r"\bepisode\s+(\d{1,3})\b",request,re.I)
+    return int(match[1]) if match else None
+
+
+def episode_matches(path, episode, season=None):
+    if episode is None:
+        return True
+    marker = re.search(r"(?<![a-z0-9])s(\d{1,3})[ ._-]*e(\d{1,3})(?!\d)"
+                       r"|(?<!\d)(\d{1,3})x(\d{1,3})(?!\d)",path.stem,re.I)
+    if marker:
+        number, selected = (int(n) for n in marker.groups() if n is not None)
+        return selected==episode and (season is None or season==number)
+    marker = re.search(r"\b(?:episode|ep|e)[ ._-]*(\d{1,3})(?!\d)",path.stem.replace("_"," "),re.I)
+    if not marker or int(marker[1])!=episode:
+        return False
+    if season is None:
+        return True
+    return any(re.search(rf"\bseason[ ._-]*0*{season}\b",part,re.I) for part in path.parts[:-1])
+
+
 class Library:
     def __init__(self):
         self.results = {}
         self.opened = False
+        self.searched = set()
 
     def find(self, query, request, check):
-        self.results.clear()
         request_words = tokens(request)
         paths = set(re.findall(r'"([A-Za-z]:\\[^"\r\n]+)"',request))
         if len(paths)>1:
             raise Refused("Specify one local folder for the video search.")
-        words = tokens(re.sub(r"\b(?:episode|season)\s+\d+\b|\bin\s+vlc\b"," ",query,flags=re.I))
+        words = tokens(re.sub(r"\b(?:episode|season)\s+\d+\b|\bin\s+vlc\b"," ",query,flags=re.I)) - QUERY_FILLER
         if (not (paths or request_words & {"downloads","videos","vlc","local","folder","file"})
-                or not words - QUERY_FILLER or not words <= request_words
+                or not words or not words <= request_words
                 or len(query)>95 or not re.fullmatch(r"[\w .’'-]+",query)):
             raise Refused("Search with the video or series title from the request.")
+        key = frozenset(words)
+        if key in self.searched:
+            raise Refused("This title has already been checked. Use a matching result or ask for the folder or filename.")
+        if len(self.searched)>=2:
+            raise Refused("Local search limit reached. Use a matching result or ask for the folder or filename.")
+        self.searched.add(key)
         if paths:
             root = Path(next(iter(paths)))
             if not root.is_dir() or not safe(root) or root.resolve()!=root.absolute():
@@ -56,32 +83,48 @@ class Library:
             roots = (Path.home()/"Videos",)
         else:
             roots = (downloads(),) if "downloads" in request_words else (downloads(),Path.home()/"Videos")
+        season = re.search(r"\bseason\s+(\d{1,3})\b",request,re.I)
+        episode = episode_number(request)
+        selected_season = int(season[1]) if season else None
         names = {}
         for root in dict.fromkeys(roots):
             if len(self.results)>=100:
                 break
             if not root.drive.startswith("\\") and root.is_dir() and safe(root):
-                names.update(self.find_in(root,words,check))
+                names.update(self.find_in(root,words,check,episode,selected_season))
         return names
 
-    def find_in(self, root, words, check):
+    def find_in(self, root, words, check, episode=None, season=None):
         budget = 4000
         names = {}
         for folder, dirs, files in os.walk(root,followlinks=False):
             check()
             current = Path(folder)
             depth = len(current.relative_to(root).parts)
-            dirs[:] = [d for d in dirs[:budget] if depth<5 and safe(current/d)]
+            children = []
+            for directory in dirs[:budget] if depth<5 else ():
+                try:
+                    if safe(current/directory):
+                        children.append(directory)
+                except OSError:
+                    continue
+            dirs[:] = children
             budget -= len(dirs)
             for name in files[:budget]:
                 check()
                 budget -= 1
                 file = current / name
-                if file.suffix.lower() not in VIDEO or not words <= tokens(str(file.relative_to(root))):
+                if (file.suffix.lower() not in VIDEO or not words <= tokens(str(file.relative_to(root)))
+                        or not episode_matches(file,episode,season)):
                     continue
-                if not safe(file) or not file.is_file():
+                try:
+                    if not safe(file) or not file.is_file():
+                        continue
+                    stat = file.stat()
+                except OSError:
                     continue
-                stat = file.stat()
+                if any(record[1]==file for record in self.results.values()):
+                    continue
                 ref = f"M{len(self.results)+1}"
                 self.results[ref] = (root,file,stat.st_ino,stat.st_mtime_ns,stat.st_size)
                 names[ref] = str(file.relative_to(root))[:240]
@@ -113,4 +156,7 @@ class Library:
         check()
         subprocess.Popen([*args,str(file)])
         self.opened = True
-        return "Launched VLC with the selected file. Verify playback. Audio preference requested only, not verified."
+        result = f"Launched VLC with {file.name}. Playback has not been verified."
+        if match[2]:
+            result += " The requested audio preference was passed to VLC and is not verified."
+        return result

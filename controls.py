@@ -2,6 +2,8 @@
 import base64
 import ctypes
 import io
+from contextlib import ExitStack
+from functools import cached_property
 import os
 import re
 import subprocess
@@ -18,9 +20,15 @@ import win32process
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
 from pywinauto import Desktop
 
-# Browser accelerators are an input allowlist, never a translation from user text.
-SHORTCUTS = ("ctrl+l", "ctrl+t", "ctrl+n", "ctrl+shift+n", "ctrl+f")
+# Resolve keys against the installed Windows backend, including punctuation
+# and media keys. An action is a chord, never a script or a series of macros.
+KEY_ALIASES = {"control":"ctrl","windows":"win","super":"win","return":"enter",
+               "escape":"esc","del":"delete","plus":"+","minus":"-","spacebar":"space",
+               "pgup":"pageup","pgdn":"pagedown","arrowup":"up","arrowdown":"down",
+               "arrowleft":"left","arrowright":"right","ins":"insert","bksp":"backspace"}
+MODIFIERS = frozenset(k+s for k in ("ctrl","alt","shift","win") for s in ("","left","right"))
 ACTIONS = {
+    "rename_variable": "Rename an explicitly requested Python variable in the last Airshift draft. Put old and new names separated by one space in value.",
     "open_folder": "Open a Windows folder in File Explorer. Use downloads, desktop, documents, pictures, music, videos, or explorer in value.",
     "open_app": "Open an installed app by its exact Windows Start menu name.",
     "taskbar_click": "Click a visible Windows taskbar app or Start button at x,y.",
@@ -30,16 +38,20 @@ ACTIONS = {
     "seek": "Seek using a timestamped hover preview. Supply x,y on the timeline and absolute target time in value as H:MM:SS.",
     "maximize": "Maximize the active window. No coordinates.",
     "chrome": "Launch Chrome with a blank tab. Takes no URL or parameters.",
-    "shortcut": "Send one Chrome shortcut in value. Allowed: " + ", ".join(SHORTCUTS),
+    "remember_link": "Save the current Chrome page URL for this task. Empty value. Use the returned token in type or fill on another site.",
+    "shortcut": "Press one Windows PyAutoGUI key or chord in the focused app, e.g. tab, f2, ctrl+c, ctrl+shift+p, win+e, alt+tab. Optional repeat and duration_ms. F8 stops Airshift.",
     "navigate": "Load one full HTTPS URL from value in the active Chrome tab.",
     "open_editor": "Launch a blank editor. Set editor to vscode or notepad.",
-    "write_note": "Open a fresh unsaved Notepad tab and write literal text in value. Never supply a filename.",
+    "write_note": "Open a new unsaved Notepad tab. Empty value leaves it blank. Otherwise write literal text. No filename.",
     "find_media": "Search Downloads or Videos for a requested local video. Put only the series or title in value.",
     "play_media": "Open one matching video in VLC. value is a returned ID and optional ISO audio preference, e.g. M3 eng.",
     "create_file": "Save a new text or source file in Documents/Airshift Drafts. Set filename and full contents in value. Optional editor: vscode or notepad.",
     "move": "Move pointer to normalized x,y in the visible primary screen.",
-    "click": "Left click at normalized x,y. Leave value empty for one click or use double for a double-click.",
-    "scroll": "Scroll at x,y. Set value to down or up.",
+    "click": "At x,y use empty value for left, double, triple, right or middle. Optional modifiers, repeat or duration_ms for a hold.",
+    "drag": "Drag from x,y to x2,y2. Value left (default), middle or right. Optional modifiers and duration_ms.",
+    "fill": "In Chrome focus an empty visible search or chat field at x,y and type value without submitting.",
+    "search": "In Chrome click an empty visible search field at x,y, type value and submit with Enter if unchanged. For live suggestions use click then type separately.",
+    "scroll": "Wheel at x,y. Use up, down, left or right. Optional repeat in wheel notches and modifiers.",
     "inspect": "Read ordered links and nearby numbers from the active browser page.",
     "find_text": "Find and scroll directly to a short label, heading or term in the active Chrome page. Put text in value.",
     "reveal": "Scroll to a link. Put its exact reference from the latest inventory in value.",
@@ -50,9 +62,10 @@ ACTIONS = {
     "done": "Finish with a concise answer or verified result in reason.",
     "ask": "Pause for missing information or when stuck. Put question in reason.",
 }
-REVIEW = frozenset(("navigate", "click", "type", "enter", "scroll"))
-POINT = frozenset(("click", "move", "scroll"))
-APPROVED_KEYS = frozenset(("action", "reason", "value", "x", "y", "frame", "editor", "filename", "evidence"))
+REVIEW = frozenset(("navigate", "click", "type", "enter", "scroll", "shortcut", "drag"))
+POINT = frozenset(("click", "move", "scroll","drag"))
+APPROVED_KEYS = frozenset(("action", "reason", "value", "x", "y", "frame", "editor", "filename", "evidence",
+                           "x2","y2","repeat","duration_ms","modifiers","relative"))
 USER = ctypes.windll.user32
 USER.GetForegroundWindow.restype = ctypes.c_void_p
 FONT = ImageFont.truetype("segoeuib.ttf", 16)
@@ -70,6 +83,66 @@ class Repeated(Refused):
     """The previous input may already have taken effect."""
 
 
+def chord(value, *, modifiers=False):
+    text = "space" if value==" " else value.lower().replace(" ","")
+    if text=="+":
+        text = "plus"
+    elif text.endswith("++"):
+        text = text[:-1]+"plus"
+    keys = tuple(KEY_ALIASES.get(k,k) for k in text.split("+"))
+    if (not 1<=len(keys)<=10 or len(set(keys))!=len(keys)
+            or any(not k or not pyautogui.isValidKey(k) or
+                   pyautogui.platformModule.keyboardMapping.get(k)==-1 for k in keys)):
+        raise Changed("Use one valid Windows key or chord such as ctrl+shift+p. Send separate actions for a sequence.")
+    if modifiers and any(k not in MODIFIERS for k in keys):
+        raise Changed("Use only ctrl, shift, alt or win as mouse modifiers.")
+    if keys==("f8",):
+        raise Changed("F8 is Airshift's stop key.")
+    return keys
+
+
+def repeat_sensitive(value):
+    keys = chord(value)
+    return (bool(set(keys) & {"delete","backspace","enter"})
+            or ("f4" in keys and len(keys)>1)
+            or (len(keys)>1 and bool(set(keys) & {"w","v","x","insert"})))
+
+
+def system_chord(action):
+    if action.get("action")!="shortcut":
+        return False
+    keys = chord(action["value"])
+    return (any(k in ("win","winleft","winright") for k in keys)
+            or keys in (("alt","tab"),("alt","shift","tab"),("ctrl","esc")))
+
+
+def explorer_window(handle):
+    try:
+        return win32gui.GetClassName(handle) in ("CabinetWClass","ExploreWClass","Progman","WorkerW")
+    except win32gui.error:
+        return False
+
+
+def gesture_options(action):
+    name = action["action"]
+    mods = action.get("modifiers","")
+    repeat = action.get("repeat",1)
+    duration = action.get("duration_ms",0)
+    relative = action.get("relative",False)
+    if (type(repeat) is not int or not 1<=repeat<=100 or type(duration) is not int
+            or not 0<=duration<=5000 or repeat*duration>5000 or type(relative) is not bool):
+        raise Changed("Use 1-100 repetitions and up to 5000 ms total hold time.")
+    if not isinstance(mods,str) or (mods and name not in POINT | {"taskbar_click"}) or (relative and name not in POINT):
+        raise Changed("Mouse modifiers and relative coordinates apply only to pointer actions.")
+    if repeat!=1 and name not in ("shortcut","click","scroll","taskbar_click"):
+        raise Changed("Only keys, clicks and wheel actions support repeat.")
+    if duration and name not in ("move","click","drag","shortcut","taskbar_click"):
+        raise Changed("Hold time applies only to keys, clicks and pointer motion.")
+    if mods:
+        action = dict(action,modifiers="+".join(chord(mods,modifiers=True)))
+    return action
+
+
 def checked(action):
     if not isinstance(action, dict) or set(action) - APPROVED_KEYS:
         raise Refused("Unrecognized command fields.")
@@ -85,6 +158,19 @@ def checked(action):
     quote = action.get("evidence", "")
     if not isinstance(quote, str) or len(quote) > 300 or (quote and not quote.isprintable()):
         raise Refused("Invalid source excerpt.")
+    mods = action.get("modifiers","")
+    if isinstance(mods,str) and mods:
+        mods = mods.strip().lower()
+        if mods in ("","none","null","no modifiers"):
+            action = dict(action,modifiers="")
+        elif name=="scroll" and mods in ("up","down","left","right") and value in ("",mods):
+            action = dict(action,value=mods,modifiers="")
+            value = mods
+        elif name=="shortcut" and value:
+            held = chord(mods,modifiers=True)
+            keys = chord(value)
+            value = "+".join(dict.fromkeys(held+keys))
+            action = dict(action,value=value,modifiers="")
     draft = name == "create_file"
     if not isinstance(value, str) or len(value) > (10000 if draft else 1500):
         raise Refused("Invalid value.")
@@ -94,6 +180,10 @@ def checked(action):
         action = dict(action, value=value)
     if any(not ch.isprintable() and not ((draft or note) and ch in "\t\n") for ch in value):
         raise Refused("Hidden characters and multiline input are blocked.")
+    if note and not value.strip() and action.get("editor","") in ("","notepad"):
+        # A blank note and launching Notepad use the same verified, unsaved tab.
+        action = dict(action,action="open_editor",editor="notepad",value="")
+        name,value = "open_editor",""
     if name == "open_editor" or draft:
         if draft and (not isinstance(action.get("filename"), str) or not action["filename"]):
             raise Refused("A new file needs a filename.")
@@ -105,29 +195,54 @@ def checked(action):
         raise Refused("Unexpected editor field.")
     if not draft and action.get("filename"):
         raise Refused("Unexpected filename.")
+    action = gesture_options(action)
     if name == "scroll" and "x" not in action and "y" not in action:
         action = dict(action, x=630, y=620)
-    if name in POINT or name in ("seek","taskbar_click"):
-        for axis in ("x", "y"):
-            if type(action.get(axis)) is not int or not 0 <= action[axis] <= 1000:
+    if name in POINT or name in ("seek","taskbar_click","search","fill"):
+        for axis in (("x","y","x2","y2") if name=="drag" else ("x","y")):
+            low = -1000 if action.get("relative") else 0
+            if type(action.get(axis)) is not int or not low <= action[axis] <= 1000:
                 raise Refused("Invalid screen location.")
-    if name=="click" and value not in ("","double"):
-        raise Refused("For clicks, use an empty value or double.")
+    if name=="drag":
+        button = value.strip().lower() or "left"
+        if button not in ("left","right","middle"):
+            raise Changed("Specify a left, middle or right drag.")
+        action = dict(action,value=button)
+    if name in ("click","taskbar_click"):
+        button = value.strip().lower().replace("_"," ").replace("-"," ")
+        if button in ("left","single","click","left click","single click"):
+            button = ""
+        elif button in ("right click","double click","middle click","triple click"):
+            button = button.split()[0]
+        if button not in ("","double","triple","right","middle"):
+            raise Changed('No click issued. Use left, double, triple, middle or right.')
+        if button in ("double","triple") and action.get("duration_ms",0)*(2 if button=="double" else 3)>5000:
+            raise Changed("Use up to 5000 ms total hold time.")
+        if button in ("double","triple") and action.get("repeat",1)>1:
+            raise Changed("Use either double/triple or repeat for a click count.")
+        if value!=button:
+            action = dict(action,value=button)
+    if name=="remember_link" and value:
+        raise Changed("Use remember_link with an empty value on the source page. Chrome supplies the address.")
+    if name in ("search","fill") and (not value.strip() or len(value)>500):
+        raise Refused("Use a short search query.")
+    if name=="rename_variable" and not re.fullmatch(r"[A-Za-z_]\w* [A-Za-z_]\w*",value):
+        raise Refused("Provide the old and new variable names.")
     if name == "find_text" and (not value.strip() or len(value)>90):
         raise Refused("Use one short label to locate on the page.")
-    if name == "scroll" and value not in ("down", "up"):
+    if name == "scroll" and value not in ("down", "up","left","right"):
         raise Refused("Unknown scroll direction.")
-    if name in ("type","write_note","find_media","play_media") and not value.strip():
+    if name in ("type","find_media","play_media") and not value.strip():
         raise Refused("Missing text.")
     if name == "shortcut":
-        keys = value.lower().replace(" ", "")
-        if keys not in SHORTCUTS:
-            raise Refused("That shortcut is not allowed.")
-        action = dict(action, value=keys)
+        keys = chord(value)
+        if action.get("repeat",1)>1 and set(keys)&{"enter","delete","backspace"}:
+            raise Changed("Send a single editing or submission action and verify its effect.")
+        action = dict(action,value="+".join("plus" if key=="+" else key for key in keys))
     if name=="player_button" and value.lower() not in ("pause","play","mute","unmute"):
-        raise Refused("Use a supported playback button.")
+        raise Changed("Use a visible playback control instead.")
     if name=="open_folder" and value.lower() not in ("downloads","desktop","documents","pictures","music","videos","explorer"):
-        raise Refused("Choose a supported Windows folder.")
+        raise Changed("Open File Explorer and navigate to that folder visually.")
     if name=="open_app" and (not value.strip() or len(value)>100):
         raise Refused("Provide the installed app's display name.")
     if name=="seek" and not re.fullmatch(r"\d{1,2}:[0-5]\d:[0-5]\d",value):
@@ -154,7 +269,19 @@ def window_pid(handle):
 
 
 def root_at(point):
-    return win32gui.GetAncestor(win32gui.WindowFromPoint(point), win32con.GA_ROOT)
+    root = win32gui.GetAncestor(win32gui.WindowFromPoint(point), win32con.GA_ROOT)
+    # Classic Windows context menus receive the click while their owner keeps
+    # foreground focus. Don't try to activate the popup and dismiss the menu.
+    if root:
+        try:
+            if win32gui.GetClassName(root)=="#32768":
+                owner = win32gui.GetWindow(root,win32con.GW_OWNER)
+                if (owner and owner==foreground() and window_pid(root)==window_pid(owner)
+                        and win32gui.IsWindowVisible(root)):
+                    return owner
+        except win32gui.error:
+            return 0
+    return root
 
 
 def foreground():
@@ -208,17 +335,43 @@ class Screen:
     image: Image.Image
     size: tuple
     captured: float
+    cursor: tuple | None = None
+
+    def absolute(self,action):
+        if not action.get("relative"):
+            return action
+        if self.cursor is None or tuple(pyautogui.position())!=self.cursor:
+            raise Changed("The pointer moved since this view. Use fresh absolute coordinates.")
+        out = dict(action,relative=False)
+        for axis,base,extent in zip(("x","y"),self.cursor,self.size):
+            for k in ([axis,axis+"2"] if action["action"]=="drag" else [axis]):
+                out[k] = round(1000*base/(extent-1))+action[k]
+                if not 0<=out[k]<=1000:
+                    raise Changed("Relative move goes outside the displayed screen.")
+        return out
+
+    def cursor_hint(self):
+        if self.cursor is None:
+            return None
+        return [round(1000*c/(length-1)) for c,length in zip(self.cursor,self.size)]
+
+    def end_point(self,action):
+        return self.point({"x":action["x2"],"y":action["y2"]})
 
     def point(self, action):
         return tuple(round((length - 1) * action[k] / 1000)
                      for k, length in zip(("x", "y"), self.size))
 
     def encoded(self):
+        return self._jpeg
+
+    @cached_property
+    def _jpeg(self):
         image = self.image.copy()
         draw = ImageDraw.Draw(image)
         draw.rectangle((0, 0, 105, 23), fill="#191430")
         draw.text((5, 0), f"VIEW {self.number}", font=FONT, fill="#ffffff")
-        return jpeg(image,quality=88)
+        return jpeg(image,quality=82)
 
     def location(self, point):
         return tuple(round(p * extent / screen)
@@ -227,7 +380,7 @@ class Screen:
 
 def taskbar_handle(point):
     handle = root_at(point)
-    if handle and win32gui.GetClassName(handle) in ("Shell_TrayWnd","Shell_SecondaryTrayWnd"):
+    if handle and restricted_surface(handle)=="taskbar":
         path = executable_path(handle)
         if path == Path(os.environ["SystemRoot"]) / "explorer.exe":
             return handle
@@ -254,6 +407,19 @@ def focus_visible_window(view,point,handle,ui_pid,check):
     return foreground()==handle
 
 
+def focused_button_label(handle):
+    """Only inspect action controls. Do not read focused text or passwords."""
+    try:
+        from pywinauto.uia_defines import IUIA
+        node = IUIA().iuia.GetFocusedElement()
+        if (foreground()==handle and not node.CurrentIsPassword
+                and node.CurrentControlType in (50000,50011,50005)):
+            return (node.CurrentName or "")[:160]
+    except Exception:
+        pass
+    return ""
+
+
 def pointer_labels(point):
     """Read nearby accessible names for deletion detection in any app."""
     try:
@@ -269,6 +435,47 @@ def pointer_labels(point):
         return " ".join(labels)
     except Exception:
         return ""
+
+
+def visible_app_controls(handle,check,deadline=None):
+    """Small accessibility snapshot for native apps, without reading field values."""
+    from collections import deque
+
+    if foreground()!=handle:
+        return []
+    queue = deque([Desktop(backend="uia").window(handle=handle).wrapper_object()])
+    width,height = pyautogui.size()
+    rows = []
+    for _ in range(160):
+        if not queue or len(rows)>=24 or (deadline and time.monotonic() >= deadline):
+            break
+        check()
+        node = queue.popleft()
+        if not node.is_visible():
+            continue
+        info = node.element_info
+        role = info.control_type
+        if role in ("Button","MenuItem","ListItem","TreeItem","TabItem","Edit","CheckBox","DataItem","ComboBox","Hyperlink"):
+            label = "" if info.element.CurrentIsPassword else info.name
+            if label:
+                x,y = node.rectangle().mid_point()
+                if 0<=x<width and 0<=y<height and root_at((x,y))==handle:
+                    rows.append({"role":role,"label":label[:120],
+                                 "x":round(1000*x/max(1,width-1)),"y":round(1000*y/max(1,height-1)),
+                                 "focused":bool(info.element.CurrentHasKeyboardFocus)})
+        if role not in ("Text","Image","Edit"):
+            children = node.children()[:80]
+            if role in ("List","DataGrid","Tree","Menu"):
+                queue.extendleft(reversed(children))
+            else:
+                queue.extend(children)
+    check()
+    return rows if foreground()==handle else []
+
+
+def simple_click(action):
+    return (not action.get("value") and not action.get("modifiers")
+            and action.get("repeat",1)==1 and not action.get("duration_ms"))
 
 
 def taskbar_click(view, action, check, expected=None):
@@ -290,7 +497,7 @@ def taskbar_click(view, action, check, expected=None):
             if expected:
                 if taskbar_handle(point)!=handle or input_held() or tuple(pyautogui.position())!=point:
                     raise Changed("The taskbar or pointer moved.")
-                pyautogui.click()
+                pointer_button(action,point,check)
             return identity
         if node.handle==handle and info.control_type in ("Window","Pane","ToolBar"):
             break
@@ -319,7 +526,7 @@ def capture(number, ui_pid, *, no_target=False):
     win32gui.EnumWindows(mask, None)
     image.thumbnail(SCREEN_LIMIT)
     title = win32gui.GetWindowText(handle)[:180] if handle else "Visible desktop · no active target"
-    return Screen(number, handle, title, image, size, time.monotonic())
+    return Screen(number, handle, title, image, size, time.monotonic(), tuple(pyautogui.position()))
 
 
 def chrome_path():
@@ -466,7 +673,7 @@ def native_click(screen, action, check, probe=False):
     check()
     if tuple(pyautogui.position()) != point or foreground() != handle or root_at(point) != handle:
         raise Refused("The pointer or active window changed.")
-    if not is_chrome(handle):
+    if not is_chrome(handle) or not simple_click(action):
         return False
     try:
         item = Desktop(backend="uia").from_point(*point)
@@ -535,27 +742,47 @@ def focused_control(handle):
     return pid, info.focus
 
 
+def global_shortcut(action,ui_pid,check):
+    """With no active target, only permit an OS chord while the bar still owns focus."""
+    if not system_chord(action):
+        raise Changed("Choose a target window first.")
+    def guard():
+        check()
+        if (foreground() and not panel_active(ui_pid)) or input_held():
+            raise Changed("An application gained focus. Use the fresh view.")
+        pyautogui.failSafeCheck()
+    key_gesture(action,guard,check)
+
+
 def target_details(screen, action, ui_pid):
     name = action["action"]
     handle = screen.window
     if not handle or window_pid(handle) == ui_pid or foreground() != handle:
-        raise Refused("Focus the target application and try again.")
-    if restricted_surface(handle) and name not in ("click","move"):
-        raise Refused("Terminal, desktop and taskbar input are blocked.")
+        raise Changed("The target lost focus. Choose the active application on the next view.")
+    if restricted_surface(handle) and name not in POINT | {"shortcut","enter","type"}:
+        raise Changed("Use a visible control or keyboard shortcut on this surface.")
     point = screen.point(action) if name in POINT else None
     if point and root_at(point) != handle:
-        raise Refused("Target is covered or outside the active window.")
-    title = {"type": "Type literal text", "enter": "Press Enter", "click": "Left click",
+        raise Changed("Target is covered or outside the active window.")
+    title = {"type": "Type literal text", "enter": "Press Enter", "click": (action.get("value") or "left").title()+" click",
              "scroll": "Scroll " + action.get("value", ""), "move": "Move pointer",
-             "navigate": "Open in the current Chrome tab", "shortcut": "Browser shortcut"}[name]
+             "drag":"Drag selection", "navigate": "Open in the current Chrome tab", "shortcut": "Keyboard shortcut"}[name]
     detail = screen.title
     if point:
         detail += f"\nScreen position  {point[0]}, {point[1]}"
+        if name=="drag":
+            end = screen.end_point(action)
+            destination = root_at(end)
+            if not destination or window_pid(destination)==ui_pid:
+                raise Changed("Select a visible destination outside Airshift.")
+            detail += f" to {end[0]}, {end[1]}"
+        if action.get("modifiers") or action.get("value") or action.get("repeat",1)>1:
+            detail += f"\n{action.get('modifiers','')} {action.get('value','')} x{action.get('repeat',1)}"
         preview = visible_area(screen.image, screen.location(point))
         ImageDraw.Draw(preview).ellipse((86, 37, 104, 55), outline="#ff477e", width=3)
         preview = preview.resize((380, 184))
     else:
-        if name in ("type", "navigate"):
+        if name in ("type", "navigate","shortcut"):
             detail += "\n\n" + action["value"]
         preview = screen.image.copy()
         preview.thumbnail((440, 230))
@@ -571,8 +798,16 @@ def verify_target(before, after, action, ui_pid, focus, stable_field=False, live
     _, active = target_details(after, action, ui_pid)
     if active != focus:
         raise Changed("Keyboard focus changed.")
+    # An ordinary wheel gesture targets the scroll region, not the pixels of
+    # a button. target_details already rechecked visibility and window ownership.
+    if action["action"]=="scroll" and not action.get("modifiers"):
+        return
     if action["action"] in POINT:
         point = before.location(before.point(action))
+        if action["action"]=="drag":
+            end = before.location(before.end_point(action))
+            if difference(visible_area(before.image,end),visible_area(after.image,end))>2:
+                raise Changed("The drop destination changed.")
         if not live_control and difference(visible_area(before.image, point), visible_area(after.image, point)) > 2:
             raise Changed("The area under the pointer changed.")
     elif not stable_field and action["action"] not in ("navigate", "shortcut") and difference(before.image, after.image) > 1.2:
@@ -653,11 +888,122 @@ def submit_address(field, requested, guard):
     pyautogui.press("enter")
 
 
+def _release_key(key):
+    try:
+        pyautogui.keyUp(key,_pause=False)
+    except pyautogui.FailSafeException:
+        # The corner stop must never strand modifiers. Only release owned input.
+        pyautogui.platformModule._keyUp(key)
+
+
+def _release_mouse(button):
+    try:
+        pyautogui.mouseUp(button=button,_pause=False)
+    except pyautogui.FailSafeException:
+        pyautogui.platformModule._mouseUp(*pyautogui.position(),button)
+
+
+def _hold_keys(stack,keys,check):
+    for key in keys:
+        check()
+        pyautogui.keyDown(key,_pause=False)
+        stack.callback(_release_key,key)
+
+
+def _pause(seconds,check):
+    until = time.monotonic()+seconds
+    while (remaining:=until-time.monotonic())>0:
+        check()
+        pyautogui.failSafeCheck()
+        time.sleep(min(.02,remaining))
+
+
+def key_gesture(action,guard,check):
+    keys = chord(action["value"])
+    for i in range(action.get("repeat",1)):
+        if i:
+            _pause(.045,check)
+        guard()
+        with ExitStack() as stack:
+            _hold_keys(stack,keys,check)
+            _pause(action.get("duration_ms",0)/1000,check)
+
+
+def _move(start,end,ms,check):
+    steps = max(1,round(ms/16))
+    current = start
+    for n in range(1,steps+1):
+        if ms:
+            _pause(ms/1000/steps,check)
+        check()
+        if tuple(pyautogui.position())!=current:
+            raise Refused("Pointer moved during the gesture.")
+        current = tuple(round(a+(b-a)*n/steps) for a,b in zip(start,end))
+        pyautogui.moveTo(*current,_pause=False)
+
+
+def pointer_button(action,point,check):
+    value = action.get("value","")
+    count = {"double":2,"triple":3}.get(value,action.get("repeat",1))
+    button = value if value in ("right","middle") else "left"
+    owner = root_at(point)
+    with ExitStack() as keys:
+        if action.get("modifiers"):
+            _hold_keys(keys,chord(action["modifiers"],modifiers=True),check)
+        for n in range(count):
+            if n:
+                _pause(.075,check)
+            check()
+            if tuple(pyautogui.position())!=point or root_at(point)!=owner:
+                raise Refused("The click target moved.")
+            if action.get("duration_ms"):
+                with ExitStack() as held:
+                    pyautogui.mouseDown(button=button,_pause=False)
+                    held.callback(_release_mouse,button)
+                    _pause(action["duration_ms"]/1000,check)
+            else:
+                pyautogui.click(button=button,_pause=False)
+
+
+def pointer_motion(action,screen,point,check):
+    name = action["action"]
+    with ExitStack() as stack:
+        if action.get("modifiers"):
+            _hold_keys(stack,chord(action["modifiers"],modifiers=True),check)
+        check()
+        if name=="move":
+            _move(tuple(pyautogui.position()),point,action.get("duration_ms",0),check)
+        elif name=="scroll":
+            direction = action["value"]
+            count = action.get("repeat",3)
+            if direction in ("left","right"):
+                # The bundled PyAutoGUI Windows hscroll forwards to vertical scroll.
+                USER.mouse_event(0x01000,0,0,120*count*(1 if direction=="right" else -1),0)
+            else:
+                wheel(direction=="down",count)
+        else:
+            end = screen.end_point(action)
+            button = action["value"]
+            pyautogui.mouseDown(button=button,_pause=False)
+            stack.callback(_release_mouse,button)
+            try:
+                _move(point,end,action.get("duration_ms") or 360,check)
+                check()
+                if tuple(pyautogui.position())!=end:
+                    raise Refused("Drop target moved.")
+            except Exception:
+                if foreground()==screen.window:
+                    pyautogui.press("esc",_pause=False)
+                raise
+
+
 def dispatch(action, screen, approved, check, confirm_live=None):
     """One prevalidated action. New actions cannot inherit a prior approval."""
     action = checked(action)
+    if action.get("relative"):
+        action = screen.absolute(action)
     name = action["action"]
-    if name not in REVIEW | {"move", "chrome", "shortcut"}:
+    if name not in REVIEW | {"move", "chrome"}:
         raise Refused("This action has no Windows executor.")
     if name in REVIEW and not approved:
         raise Refused("This action requires a one-time approval.")
@@ -676,15 +1022,14 @@ def dispatch(action, screen, approved, check, confirm_live=None):
         path = chrome_path()
         guard()
         subprocess.Popen([path, "about:blank"])
-    elif name in ("shortcut", "navigate"):
+    elif name=="shortcut":
+        key_gesture(action,guard,check)
+    elif name=="navigate":
         guard()
         if not is_chrome(screen.window):
             raise Refused("This operation requires the active Chrome browser.")
         field = chrome_address(screen.window)
         guard()
-        if name == "shortcut":
-            pyautogui.hotkey(*action["value"].split("+"))
-            return
         # Stay in the observed window and profile. Never launch another browser
         # process for a destination or turn model text into command-line flags.
         field.set_focus()
@@ -694,31 +1039,38 @@ def dispatch(action, screen, approved, check, confirm_live=None):
         field.iface_value.SetValue(action["value"])
         time.sleep(.12)
         submit_address(field, action["value"], guard)
-    elif name == "type":
-        unicode_text(action["value"], guard)
-    elif name == "enter":
+    elif name in ("type","enter"):
+        if confirm_live and not confirm_live():
+            raise Changed("Search field changed before input.")
+        if name=="type":
+            unicode_text(action["value"], guard)
+            return
         guard()
         pyautogui.press("enter")
     else:
         point = screen.point(action)
         guard()
-        if name == "move" and tuple(pyautogui.position()) == point:
-            keep_hover(screen.window, point)
-        elif tuple(pyautogui.position()) != point:
+        def still_active():
+            check()
+            if foreground()!=screen.window:
+                raise Refused("Focus moved during the gesture.")
+        if name=="move":
+            if tuple(pyautogui.position())==point:
+                keep_hover(screen.window,point)
+            else:
+                pointer_motion(action,screen,point,still_active)
+            return
+        if tuple(pyautogui.position()) != point:
             pyautogui.moveTo(*point, duration=.08, _pause=False)
         guard()
         if tuple(pyautogui.position()) != point:
             raise Refused("The pointer was moved.")
-        if name == "click":
-            clicks = 2 if action.get("value")=="double" else 1
+        if name in ("click","drag"):
             if confirm_live is not None:
                 if not confirm_live() or tuple(pyautogui.position()) != point:
                     raise Changed("The live control moved or disappeared.")
                 guard()
-                if clicks==2:
-                    pyautogui.doubleClick(interval=.09)
-                else:
-                    pyautogui.click()
+                pointer_button(action,point,still_active)
                 return
             # A hover can open a menu under the pointer after the user reviewed it.
             x, y = point
@@ -730,9 +1082,7 @@ def dispatch(action, screen, approved, check, confirm_live=None):
             if difference(before, after) > 10 or tuple(pyautogui.position()) != point:
                 raise Changed("Hover changed the target before the click.")
             guard()
-            if clicks==2:
-                pyautogui.doubleClick(interval=.09)
-            else:
-                pyautogui.click()
-        elif name == "scroll":
-            wheel(action["value"] == "down")
+        if name=="click":
+            pointer_button(action,point,still_active)
+        else:
+            pointer_motion(action,screen,point,still_active)
